@@ -1,0 +1,7 @@
+.zig-cache/
+zig-out/
+/holo-sql-*/
+/holo-store-*/
+/holo-table-*.csv
+/???-*.csv
+/holo-chunk-*.chunk

@@ -1,0 +1,55 @@
+{
+  "kind": "holo.codec-matrix",
+  "version": 1,
+  "block_versions": [1, 2],
+  "codecs": [
+    {"id": 0, "name": "none", "since_version": 1},
+    {"id": 1, "name": "zstd", "since_version": 2}
+  ],
+  "zstd": {"version": "1.5.6", "license": "BSD-3-Clause", "level": 3},
+  "write_defaults": {
+    "holo_chunk_write": 0,
+    "holoset_pack": 0,
+    "volume_set": 0,
+    "note": "codec 0 is the default so pre-WP02 readers can still verify/cat codec 0 volumes; codec 1 is opt-in (--codec zstd / holo_chunk_write_ex codec 1)."
+  },
+  "acceptance": [
+    {"id": "v1-codec0-wp02", "block_version": 1, "codec": 0, "reader": "wp02", "accept": true},
+    {"id": "v2-codec0-wp02", "block_version": 2, "codec": 0, "reader": "wp02", "accept": true},
+    {"id": "v2-codec1-wp02", "block_version": 2, "codec": 1, "reader": "wp02", "accept": true},
+    {"id": "v2-codec7-wp02", "block_version": 2, "codec": 7, "reader": "wp02", "accept": false, "error_contains": "codec 7"},
+    {"id": "v3-codec0-wp02", "block_version": 3, "codec": 0, "reader": "wp02", "accept": false, "error_contains": "version"},
+    {"id": "v1-codec0-legacy", "block_version": 1, "codec": 0, "reader": "legacy", "accept": true},
+    {"id": "v2-codec0-legacy", "block_version": 2, "codec": 0, "reader": "legacy", "accept": true},
+    {"id": "v2-codec1-legacy", "block_version": 2, "codec": 1, "reader": "legacy", "accept": false, "error_contains": "codec 1"}
+  ],
+  "legacy_reader": {
+    "name": "holoset v2 reader before WP02",
+    "accepts": ["chunk v1 codec 0", "chunk v2 codec 0", "holoset manifest v1/v2", "single-segment codec 0 volume manifests (holoset-verify/cat)"],
+    "rejects": ["chunk v2 codec 1 (codec 1 is not supported)", "chunk v2 codec >= 2", "chunk version >= 3", "holovolume catalog (not a holoset manifest)"]
+  },
+  "reject_samples": [
+    {"id": "unknown-codec-7", "base": "codec0", "mutation": "rewrite", "old": "\"codec\":0", "new": "\"codec\":7", "error_contains": "codec 7"},
+    {"id": "unknown-version-3", "base": "codec0", "mutation": "rewrite", "old": "\"version\":2", "new": "\"version\":3", "error_contains": "version"},
+    {"id": "unknown-version-0", "base": "codec0", "mutation": "rewrite", "old": "\"version\":2", "new": "\"version\":0", "error_contains": "version"},
+    {"id": "missing-codec", "base": "codec0", "mutation": "rewrite", "old": "\"codec\":0,", "new": "", "error_contains": "codec"},
+    {"id": "truncated-last-byte", "base": "codec0", "mutation": "truncate", "value": 1, "error_contains": "payload"},
+    {"id": "truncated-zstd-frame", "base": "codec1", "mutation": "truncate", "value": 1, "error_contains": "payload"},
+    {"id": "tamper-stored-byte", "base": "codec0", "mutation": "flip_payload", "value": 0, "error_contains": "hash"},
+    {"id": "tamper-zstd-byte", "base": "codec1", "mutation": "flip_payload", "value": 0, "error_contains": "entry"},
+    {"id": "plain-bytes-over-bound", "base": "codec1", "mutation": "rewrite", "old": "\"plain_bytes\":5", "new": "\"plain_bytes\":134217729", "error_contains": "bound"},
+    {"id": "length-over-bound", "base": "codec0", "mutation": "rewrite", "old": "\"length\":5", "new": "\"length\":134217729", "error_contains": "bound"},
+    {"id": "offset-not-contiguous", "base": "codec0", "mutation": "rewrite", "old": "\"offset\":0", "new": "\"offset\":1", "error_contains": "contiguous"},
+    {"id": "length-mismatch-codec0", "base": "codec0", "mutation": "rewrite", "old": "\"plain_bytes\":5", "new": "\"plain_bytes\":6", "error_contains": "length"},
+    {"id": "zstd-frame-plain-mismatch", "base": "codec1", "mutation": "rewrite_last", "old": "\"plain_bytes\":5", "new": "\"plain_bytes\":6", "error_contains": "entry"},
+    {"id": "bad-header-length", "base": "codec0", "mutation": "header_len", "value": 99999, "error_contains": "header length"},
+    {"id": "bad-magic", "base": "codec0", "mutation": "magic", "value": 0, "error_contains": "not a chunk"}
+  ],
+  "logical_limits": {
+    "entry_plain_max": 67108864,
+    "entry_encoded_max": 67108864,
+    "block_plain_max": 134217728,
+    "block_encoded_max": 134217728,
+    "offset_semantics": "logical (decompressed) offset; v2 entries are contiguous and physical offsets are the prefix sum of encoded lengths"
+  }
+}

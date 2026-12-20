@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "sources": [
+    "src/json.c", "src/sha256.c", "src/zip.c", "src/sig.c", "src/set.c",
+    "src/table.c", "src/io.c", "src/store.c",
+    "src/store_read.c", "src/store_dir.c", "src/store_index.c",
+    "src/store_snapshot.c", "src/sql.c",
+    "src/sql_parse.c", "src/sql_plan.c", "src/sql_exec.c", "src/align.c",
+    "src/object_refs.c", "src/region_map.c", "src/composition.c",
+    "src/volume.c", "src/history.c", "src/pool.c", "src/release.c",
+    "src/index_codec.c", "src/index_reader.c", "src/index_merge.c",
+    "src/bundle.c"
+  ],
+  "zstd": {
+    "root": "vendor/zstd",
+    "sources": [
+      "lib/common/debug.c", "lib/common/entropy_common.c",
+      "lib/common/error_private.c", "lib/common/fse_decompress.c",
+      "lib/common/pool.c", "lib/common/threading.c", "lib/common/xxhash.c",
+      "lib/common/zstd_common.c", "lib/compress/fse_compress.c",
+      "lib/compress/hist.c", "lib/compress/huf_compress.c",
+      "lib/compress/zstd_compress.c", "lib/compress/zstd_compress_literals.c",
+      "lib/compress/zstd_compress_sequences.c",
+      "lib/compress/zstd_compress_superblock.c",
+      "lib/compress/zstd_double_fast.c", "lib/compress/zstd_fast.c",
+      "lib/compress/zstd_lazy.c", "lib/compress/zstd_ldm.c",
+      "lib/compress/zstd_opt.c", "lib/compress/zstdmt_compress.c",
+      "lib/decompress/huf_decompress.c", "lib/decompress/zstd_ddict.c",
+      "lib/decompress/zstd_decompress.c",
+      "lib/decompress/zstd_decompress_block.c"
+    ]
+  },
+  "include_paths": [
+    "include",
+    "vendor/zstd/lib",
+    "vendor/zstd/lib/common"
+  ],
+  "flags": ["-fno-sanitize=all", "-std=c99"],
+  "zig_objects": ["src/ed25519.zig"],
+  "platforms": {
+    "default": {
+      "sources": [], "zstd_sources": [], "include_paths": [], "flags": []
+    },
+    "windows": {
+      "sources": [], "zstd_sources": [], "include_paths": [], "flags": []
+    },
+    "linux": {
+      "sources": [], "zstd_sources": [], "include_paths": [], "flags": []
+    },
+    "macos": {
+      "sources": [], "zstd_sources": [], "include_paths": [], "flags": []
+    }
+  }
+}
