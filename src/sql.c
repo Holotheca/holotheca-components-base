@@ -328,11 +328,11 @@ static int resolve_group_field(Query *query, const HoloSqlTables *tables,
 
 static int resolve_aggregate(Query *query, const HoloSqlTables *tables,
                              char *error, size_t error_len) {
-    Field *count = &query->fields[0];
+    Field *count = &query->fields[query->field_count == 1 ? 0 : 1];
     int wildcard = count->name[0] == '*' && count->name[1] == '\0';
-    if (query->has_order) {
+    if (query->has_order && !query->has_group) {
         snprintf(error, error_len,
-                 "ORDER BY with COUNT(...) is not supported yet");
+                 "ORDER BY with COUNT(...) requires GROUP BY");
         return -1;
     }
     if (query->source == SQL_SOURCE_NODES) {
@@ -375,7 +375,32 @@ static int resolve_aggregate(Query *query, const HoloSqlTables *tables,
         }
     }
     if (query->has_group) {
-        return resolve_group_field(query, tables, error, error_len);
+        if (resolve_group_field(query, tables, error, error_len) != 0) return -1;
+        if (query->has_order) {
+            Field *ord = &query->order_field;
+            if (ord->kind != 4) {
+                int same = ord->kind == query->group_field.kind;
+                if (same && (ord->kind == 2 || ord->kind == 3))
+                    same = strcmp(ord->name, query->group_field.name) == 0;
+                if (!same) {
+                    snprintf(error, error_len,
+                             "ORDER BY column must match the GROUP BY column");
+                    return -1;
+                }
+            }
+        }
+        if (query->field_count == 2) {
+            Field *selected = &query->fields[0];
+            int same = selected->kind == query->group_field.kind;
+            if (same && (selected->kind == 2 || selected->kind == 3))
+                same = strcmp(selected->name, query->group_field.name) == 0;
+            if (!same) {
+                snprintf(error, error_len,
+                         "GROUP BY column must match the selected non-aggregate column");
+                return -1;
+            }
+        }
+        return 0;
     }
     return 0;
 }

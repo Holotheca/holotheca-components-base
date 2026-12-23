@@ -126,10 +126,10 @@ int main(void) {
                            "SELECT id, prop('dynasty') FROM nodes ORDER BY prop('dynasty') DESC LIMIT 1",
                            out, sizeof(out), error, sizeof(error)) == 0 &&
                   strstr(out, "\"c\"") != NULL && strstr(out, "清") != NULL);
-        check("explain says full scan",
+        check("explain uses the type index",
               holo_sql_run(store, "EXPLAIN SELECT id FROM nodes WHERE type = 'article'",
                            out, sizeof(out), error, sizeof(error)) == 0 &&
-                  strstr(out, "\"access\":\"full_scan\"") != NULL &&
+                  strstr(out, "\"access\":\"type_index\"") != NULL &&
                   strstr(out, "\"conditions\":1") != NULL);
         check("build the text index",
               holo_store_build_text_index(dir, "text", error, sizeof(error)) == 0);
@@ -263,6 +263,127 @@ int main(void) {
                            sizeof(out), error, sizeof(error)) == 0 &&
                   strstr(out, "\"type\":\"article\"") != NULL &&
                   strstr(out, "\"count\":2") != NULL);
+        check("GROUP BY projects the selected type column",
+              holo_sql_run(store, "SELECT type, COUNT(*) FROM nodes GROUP BY type",
+                           out, sizeof(out), error, sizeof(error)) == 0 &&
+                  strstr(out, "\"type\":\"article\"") != NULL &&
+                  strstr(out, "\"count\":2") != NULL);
+        check("GROUP BY rejects a different selected column",
+              holo_sql_run(store, "SELECT id, COUNT(*) FROM nodes GROUP BY type",
+                           out, sizeof(out), error, sizeof(error)) != 0);
+        check("GROUP BY projects the selected property column",
+              holo_sql_run(store,
+                           "SELECT prop('dynasty'), COUNT(*) FROM nodes "
+                           "GROUP BY prop('dynasty')",
+                           out, sizeof(out), error, sizeof(error)) == 0 &&
+                  strstr(out, "\"prop:dynasty\"") != NULL &&
+                  strstr(out, "\"count\":2") != NULL);
+        check("GROUP BY ORDER BY group column DESC",
+              holo_sql_run(store,
+                           "SELECT type, COUNT(*) FROM nodes GROUP BY type "
+                           "ORDER BY type DESC",
+                           out, sizeof(out), error, sizeof(error)) == 0 &&
+                  strstr(out, "\"type\":\"page\"") != NULL &&
+                  strstr(out, "\"type\":\"article\"") != NULL &&
+                  strstr(out, "\"type\":\"page\"") < strstr(out, "\"type\":\"article\""));
+        check("GROUP BY ORDER BY a different column is rejected",
+              holo_sql_run(store,
+                           "SELECT type, COUNT(*) FROM nodes GROUP BY type "
+                           "ORDER BY id",
+                           out, sizeof(out), error, sizeof(error)) != 0);
+        check("GROUP BY ORDER BY COUNT(*) DESC",
+              holo_sql_run(store,
+                           "SELECT type, COUNT(*) FROM nodes GROUP BY type "
+                           "ORDER BY COUNT(*) DESC",
+                           out, sizeof(out), error, sizeof(error)) == 0 &&
+                  strstr(out, "\"type\":\"article\"") != NULL &&
+                  strstr(out, "\"type\":\"page\"") != NULL &&
+                  strstr(out, "\"type\":\"article\"") < strstr(out, "\"type\":\"page\""));
+        check("GROUP BY ORDER BY COUNT(*) ASC",
+              holo_sql_run(store,
+                           "SELECT type, COUNT(*) FROM nodes GROUP BY type "
+                           "ORDER BY COUNT(*) ASC",
+                           out, sizeof(out), error, sizeof(error)) == 0 &&
+                  strstr(out, "\"type\":\"page\"") != NULL &&
+                  strstr(out, "\"type\":\"article\"") != NULL &&
+                  strstr(out, "\"type\":\"page\"") < strstr(out, "\"type\":\"article\""));
+        check("GROUP BY ORDER BY COUNT(*) applies LIMIT after sorting",
+              holo_sql_run(store,
+                           "SELECT type, COUNT(*) FROM nodes GROUP BY type "
+                           "ORDER BY COUNT(*) DESC LIMIT 1",
+                           out, sizeof(out), error, sizeof(error)) == 0 &&
+                  strstr(out, "\"type\":\"article\"") != NULL &&
+                  strstr(out, "\"type\":\"page\"") == NULL);
+        check("GROUP BY HAVING COUNT(*) > 1",
+              holo_sql_run(store,
+                           "SELECT type, COUNT(*) FROM nodes GROUP BY type "
+                           "HAVING COUNT(*) > 1",
+                           out, sizeof(out), error, sizeof(error)) == 0 &&
+                  strstr(out, "\"type\":\"article\"") != NULL &&
+                  strstr(out, "\"type\":\"page\"") == NULL);
+        check("GROUP BY HAVING COUNT(*) = 1",
+              holo_sql_run(store,
+                           "SELECT type, COUNT(*) FROM nodes GROUP BY type "
+                           "HAVING COUNT(*) = 1",
+                           out, sizeof(out), error, sizeof(error)) == 0 &&
+                  strstr(out, "\"type\":\"page\"") != NULL &&
+                  strstr(out, "\"type\":\"article\"") == NULL);
+        check("HAVING COUNT(*) on a plain aggregate",
+              holo_sql_run(store,
+                           "SELECT COUNT(*) FROM nodes HAVING COUNT(*) >= 3",
+                           out, sizeof(out), error, sizeof(error)) == 0 &&
+                  strcmp(out, "[{\"count\":3}]\n") == 0);
+        check("HAVING COUNT(*) can filter out a plain aggregate",
+              holo_sql_run(store,
+                           "SELECT COUNT(*) FROM nodes HAVING COUNT(*) > 3",
+                           out, sizeof(out), error, sizeof(error)) == 0 &&
+                  strcmp(out, "[]\n") == 0);
+        check("HAVING COUNT(*) works with a property group",
+              holo_sql_run(store,
+                           "SELECT prop('dynasty'), COUNT(*) FROM nodes "
+                           "GROUP BY prop('dynasty') HAVING COUNT(*) > 1",
+                           out, sizeof(out), error, sizeof(error)) == 0 &&
+                  strstr(out, "\"prop:dynasty\"") != NULL &&
+                  strstr(out, "\"count\":2") != NULL);
+        check("HAVING COUNT(column) comparison",
+              holo_sql_run(store,
+                           "SELECT COUNT(id) FROM nodes GROUP BY type "
+                           "HAVING COUNT(id) > 1",
+                           out, sizeof(out), error, sizeof(error)) == 0 &&
+                  strstr(out, "\"type\":\"article\"") != NULL &&
+                  strstr(out, "\"count\":2") != NULL);
+        check("HAVING COUNT(*) BETWEEN two bounds",
+              holo_sql_run(store,
+                           "SELECT type, COUNT(*) FROM nodes GROUP BY type "
+                           "HAVING COUNT(*) BETWEEN 1 AND 1",
+                           out, sizeof(out), error, sizeof(error)) == 0 &&
+                  strstr(out, "\"type\":\"page\"") != NULL &&
+                  strstr(out, "\"type\":\"article\"") == NULL);
+        check("HAVING COUNT(*) BETWEEN on a plain aggregate",
+              holo_sql_run(store,
+                           "SELECT COUNT(*) FROM nodes HAVING COUNT(*) BETWEEN 3 AND 3",
+                           out, sizeof(out), error, sizeof(error)) == 0 &&
+                  strcmp(out, "[{\"count\":3}]\n") == 0);
+        check("HAVING COUNT(*) NOT BETWEEN excludes the range",
+              holo_sql_run(store,
+                           "SELECT type, COUNT(*) FROM nodes GROUP BY type "
+                           "HAVING COUNT(*) NOT BETWEEN 1 AND 1",
+                           out, sizeof(out), error, sizeof(error)) == 0 &&
+                  strstr(out, "\"type\":\"article\"") != NULL &&
+                  strstr(out, "\"type\":\"page\"") == NULL);
+        check("HAVING COUNT(*) NOT BETWEEN on a plain aggregate",
+              holo_sql_run(store,
+                           "SELECT COUNT(*) FROM nodes HAVING COUNT(*) NOT BETWEEN 1 AND 2",
+                           out, sizeof(out), error, sizeof(error)) == 0 &&
+                  strcmp(out, "[{\"count\":3}]\n") == 0);
+        check("ORDER BY COUNT(column) DESC sorts grouped rows by count",
+              holo_sql_run(store,
+                           "SELECT type, COUNT(*) FROM nodes GROUP BY type "
+                           "ORDER BY COUNT(id) DESC",
+                           out, sizeof(out), error, sizeof(error)) == 0 &&
+                  strstr(out, "\"type\":\"article\"") != NULL &&
+                  strstr(out, "\"type\":\"page\"") != NULL &&
+                  strstr(out, "\"type\":\"article\"") < strstr(out, "\"type\":\"page\""));
         check("EXPLAIN reports the aggregate",
               holo_sql_run(store,
                            "EXPLAIN SELECT COUNT(*) FROM nodes GROUP BY type", out,

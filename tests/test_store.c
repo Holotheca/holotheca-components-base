@@ -180,22 +180,34 @@ int main(void) {
         write_file(mixed_nodes,
                    "{\"id\":\"m-str\",\"type\":\"doc\",\"props\":{\"v\":\"42\"}}\n"
                    "{\"id\":\"m-int\",\"type\":\"doc\",\"props\":{\"v\":42}}\n"
-                   "{\"id\":\"m-other\",\"type\":\"doc\",\"props\":{\"v\":7}}\n");
+                   "{\"id\":\"m-other\",\"type\":\"doc\",\"props\":{\"v\":7}}\n"
+                   "{\"id\":\"m-real\",\"type\":\"doc\",\"props\":{\"v\":42.0}}\n"
+                   "{\"id\":\"m-frac\",\"type\":\"doc\",\"props\":{\"v\":42.5}}\n");
         write_file(mixed_edges, "");
         size_t scan_hits[8] = {0}, index_hits[8] = {0};
+        size_t scan_frac_hits[8] = {0};
         HoloStore *scan = holo_store_open(mixed_dir, error, sizeof(error));
         size_t scan_count = scan ? holo_store_find_prop(scan, "v", "42", scan_hits, 8) : 0;
+        size_t scan_frac_count = scan ? holo_store_find_prop(scan, "v", "42.5",
+                                                             scan_frac_hits, 8) : 0;
         if (scan) holo_store_free(scan);
-        check("mixed typed scan finds string and integer",
-              scan_count == 2 && scan_hits[0] == 0 && scan_hits[1] == 1);
+        check("mixed typed scan finds string, integer and real",
+              scan_count == 3 && scan_hits[0] == 0 && scan_hits[1] == 1 &&
+              scan_hits[2] == 3);
+        check("fractional REAL scan finds one",
+              scan_frac_count == 1 && scan_frac_hits[0] == 4);
         check("build index for mixed typed fixture",
               holo_store_build_index(mixed_dir, error, sizeof(error)) == 0);
         HoloStore *indexed = holo_store_open(mixed_dir, error, sizeof(error));
         size_t index_count = indexed ? holo_store_find_prop(indexed, "v", "42", index_hits, 8) : 0;
-        check("mixed typed indexed lookup returns the same two postings",
+        size_t index_frac_hits[8] = {0};
+        size_t index_frac_count = indexed ? holo_store_find_prop(indexed, "v", "42.5",
+                                                                 index_frac_hits, 8) : 0;
+        check("mixed typed indexed lookup returns the same three postings",
               index_count == scan_count && indexed != NULL &&
-                  ((index_hits[0] == 0 && index_hits[1] == 1) ||
-                   (index_hits[0] == 1 && index_hits[1] == 0)));
+                  index_hits[0] == 0 && index_hits[1] == 1 && index_hits[2] == 3);
+        check("fractional REAL indexed lookup matches scan",
+              index_frac_count == scan_frac_count && index_frac_hits[0] == 4);
         if (indexed) holo_store_free(indexed);
         remove(mixed_nodes);
         remove(mixed_edges);

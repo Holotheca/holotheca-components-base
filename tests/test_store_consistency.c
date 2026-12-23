@@ -216,7 +216,7 @@ static void cleanup_store(const char *dir) {
         snprintf(path, sizeof(path), "%s/index/text-merge00-%04d.bin", dir, i);
         unlink_if_present(path);
     }
-    const char *files[] = {"index/text.meta.json", "index/props.jsonl",
+    const char *files[] = {"index/text.meta.json", "index/props.jsonl", "index/edge_props.jsonl", "index/node_types.jsonl",
                            "index/edges.idx", "index/nodes.catalog",
                            "index/text.jsonl"};
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {

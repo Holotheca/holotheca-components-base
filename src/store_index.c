@@ -4,6 +4,10 @@
  * selection/state and legacy postings/posting-read helpers. */
 #include "store_internal.h"
 
+static int compare_edge_prop_entries(const void *left, const void *right);
+static int compare_type_entries(const void *left, const void *right);
+static int compare_entries(const void *left, const void *right);
+
 /* ---- text tokenizer wrappers and text/props index build ---------------- */
 size_t hsi_tokenize(const char *text, char tokens[][HOLO_TOKEN_MAX],
                        size_t *offsets, size_t max) {
@@ -742,9 +746,12 @@ void hsi_load_index(HoloStore *store, const char *dir) {
                 entries = grown;
             }
             entries[count].key = strdup(key);
-            entries[count].type = strcmp(type, "i") == 0 ? "i" : "s";
+            entries[count].type = strcmp(type, "i") == 0 ? "i" :
+                                  strcmp(type, "r") == 0 ? "r" : "s";
             entries[count].value = strdup(value);
             entries[count].id = strdup(id);
+            if (strcmp(entries[count].type, "r") == 0)
+                store->has_real_prop_index = 1;
             holo_json_free(document);
             if (entries[count].key == NULL || entries[count].value == NULL ||
                 entries[count].id == NULL) {
@@ -760,12 +767,271 @@ void hsi_load_index(HoloStore *store, const char *dir) {
         start = end + 1;
     }
     free(text);
+    int entries_sorted = 1;
+    for (size_t i = 1; i < count; i++) {
+        if (compare_entries(&entries[i - 1], &entries[i]) > 0) {
+            entries_sorted = 0;
+            break;
+        }
+    }
+    if (!entries_sorted)
+        qsort(entries, count, sizeof(IndexEntry), compare_entries);
     store->entries = entries;
     store->entry_count = count;
 }
 
 int holo_store_has_index(const HoloStore *store) {
     return store != NULL && store->entries != NULL;
+}
+
+int holo_store_has_edge_prop_index(const HoloStore *store) {
+    return store != NULL && store->edge_entries != NULL;
+}
+
+int holo_store_has_type_index(const HoloStore *store) {
+    return store != NULL && store->type_entries != NULL;
+}
+
+size_t holo_store_find_type_index(const HoloStore *store, const char *type,
+                                  size_t *out, size_t cap) {
+    if (store == NULL || type == NULL || store->type_entries == NULL) return 0;
+    size_t low = 0, high = store->type_entry_count;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        if (strcmp(store->type_entries[mid].type, type) < 0) low = mid + 1;
+        else high = mid;
+    }
+    size_t matches = 0;
+    for (size_t i = low; i < store->type_entry_count; i++) {
+        const TypeIndexEntry *entry = &store->type_entries[i];
+        if (strcmp(entry->type, type) != 0) break;
+        if (out != NULL && matches < cap) out[matches] = entry->node;
+        matches++;
+    }
+    return matches;
+}
+
+size_t holo_store_find_edge_prop(const HoloStore *store, const char *key,
+                                 const char *value, size_t *out, size_t cap) {
+    if (store == NULL || key == NULL || value == NULL ||
+        store->edge_entries == NULL) {
+        return 0;
+    }
+    size_t low = 0, high = store->edge_entry_count;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        if (strcmp(store->edge_entries[mid].key, key) < 0) low = mid + 1;
+        else high = mid;
+    }
+    char *end = NULL;
+    double wanted_real = strtod(value, &end);
+    int wanted_numeric = end != value && end != NULL && *end == '\0' &&
+                         isfinite(wanted_real);
+    long long wanted_int = strtoll(value, &end, 10);
+    int wanted_integer = end != value && end != NULL && *end == '\0';
+    size_t matches = 0;
+    for (size_t i = low; i < store->edge_entry_count; i++) {
+        const EdgeIndexEntry *entry = &store->edge_entries[i];
+        if (strcmp(entry->key, key) != 0) break;
+        int equal = 0;
+        if (strcmp(entry->type, "s") == 0) {
+            equal = strcmp(entry->value, value) == 0;
+        } else if (strcmp(entry->type, "i") == 0) {
+            long long stored = strtoll(entry->value, NULL, 10);
+            equal = wanted_integer && stored == wanted_int;
+        } else if (strcmp(entry->type, "r") == 0 && wanted_numeric) {
+            double stored = strtod(entry->value, NULL);
+            equal = stored == wanted_real;
+        }
+        if (equal) {
+            if (out != NULL && matches < cap) out[matches] = entry->edge;
+            matches++;
+        }
+    }
+    return matches;
+}
+
+void hsi_load_type_index(HoloStore *store, const char *dir) {
+    char path[2048];
+    if (hsi_join_path(path, sizeof(path), dir, "index/node_types.jsonl") != 0) return;
+    size_t length = 0;
+    char error[256];
+    char *text = hsi_read_text(path, &length, error, sizeof(error));
+    if (text == NULL) return;
+    size_t header_end = 0;
+    while (header_end < length && text[header_end] != '\n') header_end++;
+    if (header_end == 0 || header_end >= length) { free(text); return; }
+    HoloJson *header = holo_json_parse(text, header_end, error, sizeof(error));
+    if (header == NULL) { free(text); return; }
+    const char *wanted_value = holo_json_get_string(
+        holo_json_get(holo_json_root(header), "nodes_sha256"), NULL);
+    char wanted[65];
+    int wanted_ok = wanted_value != NULL && strlen(wanted_value) == 64;
+    if (wanted_ok) { memcpy(wanted, wanted_value, 64); wanted[64] = '\0'; }
+    holo_json_free(header);
+    if (!wanted_ok) { free(text); return; }
+    char digest[65];
+    if (hsi_store_nodes_digest(store, dir, digest) != 0 ||
+        strcmp(digest, wanted) != 0) { free(text); return; }
+    size_t capacity = 1024, count = 0;
+    TypeIndexEntry *entries = (TypeIndexEntry *)malloc(capacity * sizeof(TypeIndexEntry));
+    if (entries == NULL) { free(text); return; }
+    size_t start = header_end + 1;
+    int failed = 0;
+    while (start <= length && !failed) {
+        size_t end = start;
+        while (end < length && text[end] != '\n') end++;
+        size_t line_len = end - start;
+        if (line_len > 0 && text[start + line_len - 1] == '\r') line_len--;
+        if (line_len > 0) {
+            HoloJson *document = holo_json_parse(text + start, line_len, error, sizeof(error));
+            if (document == NULL) { failed = 1; break; }
+            const HoloJsonValue *root = holo_json_root(document);
+            const char *type = holo_json_get_string(holo_json_get(root, "t"), NULL);
+            long long node = -1;
+            int has_node = holo_json_get_integer(holo_json_get(root, "n"), &node);
+            if (type == NULL || !has_node || node < 0 || (size_t)node >= store->node_count) {
+                holo_json_free(document);
+                failed = 1;
+                break;
+            }
+            if (count == capacity) {
+                size_t next = capacity * 2;
+                TypeIndexEntry *grown = (TypeIndexEntry *)realloc(
+                    entries, next * sizeof(TypeIndexEntry));
+                if (grown == NULL) { holo_json_free(document); failed = 1; break; }
+                entries = grown; capacity = next;
+            }
+            entries[count].type = strdup(type);
+            entries[count].node = (size_t)node;
+            holo_json_free(document);
+            if (entries[count].type == NULL) { failed = 1; break; }
+            count++;
+        }
+        if (end >= length) break;
+        start = end + 1;
+    }
+    free(text);
+    if (failed) {
+        for (size_t i = 0; i < count; i++) free((void *)entries[i].type);
+        free(entries);
+        return;
+    }
+    int entries_sorted = 1;
+    for (size_t i = 1; i < count; i++) {
+        if (compare_type_entries(&entries[i - 1], &entries[i]) > 0) {
+            entries_sorted = 0;
+            break;
+        }
+    }
+    if (!entries_sorted)
+        qsort(entries, count, sizeof(TypeIndexEntry), compare_type_entries);
+    store->type_entries = entries;
+    store->type_entry_count = count;
+}
+
+void hsi_load_edge_prop_index(HoloStore *store, const char *dir) {
+    char path[2048];
+    if (hsi_join_path(path, sizeof(path), dir, "index/edge_props.jsonl") != 0) {
+        return;
+    }
+    size_t length = 0;
+    char error[256];
+    char *text = hsi_read_text(path, &length, error, sizeof(error));
+    if (text == NULL) return;
+    size_t header_end = 0;
+    while (header_end < length && text[header_end] != '\n') header_end++;
+    if (header_end == 0 || header_end >= length) { free(text); return; }
+    HoloJson *header = holo_json_parse(text, header_end, error, sizeof(error));
+    if (header == NULL) { free(text); return; }
+    const char *wanted_value = holo_json_get_string(
+        holo_json_get(holo_json_root(header), "edges_sha256"), NULL);
+    char wanted[65];
+    int wanted_ok = wanted_value != NULL && strlen(wanted_value) == 64;
+    if (wanted_ok) {
+        memcpy(wanted, wanted_value, 64);
+        wanted[64] = '\0';
+    }
+    holo_json_free(header);
+    if (!wanted_ok) { free(text); return; }
+    char digest[65];
+    if (hsi_store_edges_digest(store, dir, digest) != 0 ||
+        strcmp(digest, wanted) != 0) {
+        free(text);
+        return;
+    }
+    size_t capacity = 1024, count = 0;
+    EdgeIndexEntry *entries = (EdgeIndexEntry *)malloc(capacity * sizeof(EdgeIndexEntry));
+    if (entries == NULL) { free(text); return; }
+    size_t start = header_end + 1;
+    int failed = 0;
+    while (start <= length && !failed) {
+        size_t end = start;
+        while (end < length && text[end] != '\n') end++;
+        size_t line_len = end - start;
+        if (line_len > 0 && text[start + line_len - 1] == '\r') line_len--;
+        if (line_len > 0) {
+            HoloJson *document = holo_json_parse(text + start, line_len, error, sizeof(error));
+            if (document == NULL) { failed = 1; break; }
+            const HoloJsonValue *root = holo_json_root(document);
+            const char *key = holo_json_get_string(holo_json_get(root, "k"), NULL);
+            const char *type = holo_json_get_string(holo_json_get(root, "t"), NULL);
+            const char *value = holo_json_get_string(holo_json_get(root, "v"), NULL);
+            long long edge = -1;
+            int has_edge = holo_json_get_integer(holo_json_get(root, "e"), &edge);
+            if (key == NULL || type == NULL || value == NULL || !has_edge ||
+                edge < 0 || (size_t)edge >= store->edge_count) {
+                holo_json_free(document);
+                failed = 1;
+                break;
+            }
+            if (count == capacity) {
+                size_t next = capacity * 2;
+                EdgeIndexEntry *grown = (EdgeIndexEntry *)realloc(
+                    entries, next * sizeof(EdgeIndexEntry));
+                if (grown == NULL) {
+                    holo_json_free(document);
+                    failed = 1;
+                    break;
+                }
+                entries = grown;
+                capacity = next;
+            }
+            entries[count].key = strdup(key);
+            entries[count].type = strcmp(type, "i") == 0 ? "i" :
+                                  strcmp(type, "r") == 0 ? "r" : "s";
+            entries[count].value = strdup(value);
+            entries[count].edge = (size_t)edge;
+            holo_json_free(document);
+            if (entries[count].key == NULL || entries[count].value == NULL) {
+                failed = 1;
+                break;
+            }
+            count++;
+        }
+        if (end >= length) break;
+        start = end + 1;
+    }
+    free(text);
+    if (failed) {
+        for (size_t i = 0; i < count; i++) {
+            free((void *)entries[i].key);
+            free((void *)entries[i].value);
+        }
+        free(entries);
+        return;
+    }
+    int entries_sorted = 1;
+    for (size_t i = 1; i < count; i++) {
+        if (compare_edge_prop_entries(&entries[i - 1], &entries[i]) > 0) {
+            entries_sorted = 0;
+            break;
+        }
+    }
+    if (!entries_sorted)
+        qsort(entries, count, sizeof(EdgeIndexEntry), compare_edge_prop_entries);
+    store->edge_entries = entries;
+    store->edge_entry_count = count;
 }
 
 static int compare_entries(const void *left, const void *right) {
@@ -785,6 +1051,236 @@ static int compare_entries(const void *left, const void *right) {
         return number_a < number_b ? -1 : (number_a > number_b ? 1 : 0);
     }
     return strcmp(a->value, b->value);
+}
+
+static int compare_edge_prop_entries(const void *left, const void *right) {
+    const EdgeIndexEntry *a = (const EdgeIndexEntry *)left;
+    const EdgeIndexEntry *b = (const EdgeIndexEntry *)right;
+    int cmp = strcmp(a->key, b->key);
+    if (cmp != 0) return cmp;
+    cmp = strcmp(a->type, b->type);
+    if (cmp != 0) return cmp;
+    if (strcmp(a->type, "i") == 0) {
+        long long na = strtoll(a->value, NULL, 10);
+        long long nb = strtoll(b->value, NULL, 10);
+        if (na != nb) return na < nb ? -1 : 1;
+    } else if (strcmp(a->type, "r") == 0) {
+        double na = strtod(a->value, NULL);
+        double nb = strtod(b->value, NULL);
+        if (na != nb) return na < nb ? -1 : 1;
+    } else {
+        cmp = strcmp(a->value, b->value);
+        if (cmp != 0) return cmp;
+    }
+    if (a->edge != b->edge) return a->edge < b->edge ? -1 : 1;
+    return 0;
+}
+
+static int compare_type_entries(const void *left, const void *right) {
+    const TypeIndexEntry *a = (const TypeIndexEntry *)left;
+    const TypeIndexEntry *b = (const TypeIndexEntry *)right;
+    int cmp = strcmp(a->type, b->type);
+    if (cmp != 0) return cmp;
+    if (a->node == b->node) return 0;
+    return a->node < b->node ? -1 : 1;
+}
+
+int hsi_save_type_index(HoloStore *store, const char *dir,
+                        char *error, size_t error_len) {
+    if (store->node_count == 0) return 0;
+    char nodes_path[2048];
+    if (hsi_join_path(nodes_path, sizeof(nodes_path), dir, "nodes.jsonl") != 0) {
+        snprintf(error, error_len, "store path is too long");
+        return -1;
+    }
+    size_t nodes_len = 0;
+    char nodes_error[256];
+    char *nodes_bytes = hsi_read_text(nodes_path, &nodes_len, nodes_error,
+                                      sizeof(nodes_error));
+    if (nodes_bytes == NULL) {
+        snprintf(error, error_len, "cannot read nodes.jsonl");
+        return -1;
+    }
+    char nodes_digest[65];
+    holo_sha256_hex((const uint8_t *)nodes_bytes, nodes_len, nodes_digest);
+    free(nodes_bytes);
+    TypeIndexEntry *entries = (TypeIndexEntry *)malloc(
+        store->node_count * sizeof(TypeIndexEntry));
+    if (entries == NULL) {
+        snprintf(error, error_len, "out of memory building node type index");
+        return -1;
+    }
+    size_t count = 0;
+    int failed = 0;
+    for (size_t i = 0; i < store->node_count; i++) {
+        const char *type = holo_store_node_type(store, i);
+        entries[count].type = strdup(type != NULL ? type : "");
+        entries[count].node = i;
+        if (entries[count].type == NULL) { failed = 1; break; }
+        count++;
+    }
+    if (failed) {
+        for (size_t i = 0; i < count; i++) free((void *)entries[i].type);
+        free(entries);
+        snprintf(error, error_len, "out of memory building node type index");
+        return -1;
+    }
+    qsort(entries, count, sizeof(TypeIndexEntry), compare_type_entries);
+    char path[2048];
+    if (hsi_join_path(path, sizeof(path), dir, "index/node_types.jsonl") != 0) {
+        for (size_t i = 0; i < count; i++) free((void *)entries[i].type);
+        free(entries);
+        snprintf(error, error_len, "store path is too long");
+        return -1;
+    }
+    FILE *file = holo_fopen(path, "wb");
+    if (file == NULL) {
+        for (size_t i = 0; i < count; i++) free((void *)entries[i].type);
+        free(entries);
+        snprintf(error, error_len, "cannot write %s", path);
+        return -1;
+    }
+    fprintf(file, "{\"version\":1,\"nodes\":%lu,\"nodes_sha256\":\"%s\"}\n",
+            (unsigned long)store->node_count, nodes_digest);
+    for (size_t i = 0; i < count; i++) {
+        fputs("{\"t\":\"", file);
+        hsi_escape_to(file, entries[i].type);
+        fprintf(file, "\",\"n\":%lu}\n", (unsigned long)entries[i].node);
+    }
+    int closed = fclose(file);
+    for (size_t i = 0; i < count; i++) free((void *)entries[i].type);
+    free(entries);
+    if (closed != 0) {
+        snprintf(error, error_len, "cannot write %s", path);
+        return -1;
+    }
+    return 0;
+}
+
+int hsi_save_edge_prop_index(HoloStore *store, const char *dir,
+                             char *error, size_t error_len) {
+    if (store->edge_count == 0) {
+        return 0;
+    }
+    char edges_path[2048];
+    if (hsi_join_path(edges_path, sizeof(edges_path), dir, "edges.jsonl") != 0) {
+        snprintf(error, error_len, "store path is too long");
+        return -1;
+    }
+    size_t edges_len = 0;
+    char edges_error[256];
+    char *edges_bytes = hsi_read_text(edges_path, &edges_len, edges_error,
+                                      sizeof(edges_error));
+    if (edges_bytes == NULL) {
+        snprintf(error, error_len, "cannot read edges.jsonl");
+        return -1;
+    }
+    char edges_digest[65];
+    holo_sha256_hex((const uint8_t *)edges_bytes, edges_len, edges_digest);
+    free(edges_bytes);
+    EdgeIndexEntry *entries = NULL;
+    size_t count = 0, capacity = 0;
+    int failed = 0;
+    for (size_t i = 0; i < store->edge_count && !failed; i++) {
+        if (store->edge_docs == NULL || store->edge_docs[i] == NULL) continue;
+        const HoloJsonValue *props = holo_json_get(
+            holo_json_root(store->edge_docs[i]), "props");
+        if (props == NULL || holo_json_type(props) != HOLO_JSON_OBJECT) continue;
+        size_t prop_count = holo_json_size(props);
+        for (size_t p = 0; p < prop_count && !failed; p++) {
+            const char *key = holo_json_key(props, p);
+            const HoloJsonValue *value = holo_json_at(props, p);
+            char number[32];
+            const char *type = NULL;
+            const char *text = NULL;
+            if (value != NULL && holo_json_type(value) == HOLO_JSON_STRING) {
+                type = "s";
+                text = holo_json_get_string(value, NULL);
+            } else if (value != NULL && holo_json_type(value) == HOLO_JSON_INTEGER) {
+                long long parsed = 0;
+                if (holo_json_get_integer(value, &parsed)) {
+                    snprintf(number, sizeof(number), "%lld", parsed);
+                    type = "i"; text = number;
+                }
+            } else if (value != NULL && holo_json_type(value) == HOLO_JSON_REAL) {
+                double parsed = 0;
+                if (holo_json_get_real(value, &parsed)) {
+                    if (parsed == 0) parsed = 0;
+                    snprintf(number, sizeof(number), "%.17g", parsed);
+                    type = "r"; text = number;
+                }
+            }
+            if (key == NULL || type == NULL || text == NULL) continue;
+            if (count == capacity) {
+                size_t next = capacity ? capacity * 2 : 64;
+                EdgeIndexEntry *grown = (EdgeIndexEntry *)realloc(
+                    entries, next * sizeof(EdgeIndexEntry));
+                if (grown == NULL) { failed = 1; break; }
+                entries = grown; capacity = next;
+            }
+            entries[count].key = strdup(key);
+            entries[count].type = type;
+            entries[count].value = strdup(text);
+            entries[count].edge = i;
+            if (entries[count].key == NULL || entries[count].value == NULL) {
+                failed = 1;
+                break;
+            }
+            count++;
+        }
+    }
+    if (failed) {
+        for (size_t i = 0; i < count; i++) {
+            free((void *)entries[i].key);
+            free((void *)entries[i].value);
+        }
+        free(entries);
+        snprintf(error, error_len, "out of memory building edge property index");
+        return -1;
+    }
+    qsort(entries, count, sizeof(EdgeIndexEntry), compare_edge_prop_entries);
+    char path[2048];
+    if (hsi_join_path(path, sizeof(path), dir, "index/edge_props.jsonl") != 0) {
+        for (size_t i = 0; i < count; i++) {
+            free((void *)entries[i].key);
+            free((void *)entries[i].value);
+        }
+        free(entries);
+        snprintf(error, error_len, "store path is too long");
+        return -1;
+    }
+    FILE *file = holo_fopen(path, "wb");
+    if (file == NULL) {
+        for (size_t i = 0; i < count; i++) {
+            free((void *)entries[i].key);
+            free((void *)entries[i].value);
+        }
+        free(entries);
+        snprintf(error, error_len, "cannot write %s", path);
+        return -1;
+    }
+    fprintf(file, "{\"version\":1,\"edges\":%lu,\"edges_sha256\":\"%s\"}\n",
+            (unsigned long)store->edge_count, edges_digest);
+    for (size_t i = 0; i < count; i++) {
+        fputs("{\"k\":\"", file);
+        hsi_escape_to(file, entries[i].key);
+        fputs("\",\"t\":\"", file);
+        fputs(entries[i].type, file);
+        fputs("\",\"v\":\"", file);
+        hsi_escape_to(file, entries[i].value);
+        fprintf(file, "\",\"e\":%lu}\n", (unsigned long)entries[i].edge);
+    }
+    int closed = fclose(file);
+    for (size_t i = 0; i < count; i++) {
+        free((void *)entries[i].key);
+        free((void *)entries[i].value);
+    }
+    free(entries);
+    if (closed != 0) {
+        snprintf(error, error_len, "cannot write %s", path);
+        return -1;
+    }
+    return 0;
 }
 
 int holo_store_build_index(const char *dir, char *error, size_t error_len) {
@@ -827,6 +1323,14 @@ int holo_store_build_index(const char *dir, char *error, size_t error_len) {
                 if (holo_json_get_integer(value, &parsed)) {
                     snprintf(number, sizeof(number), "%lld", parsed);
                     type = "i";
+                    text = number;
+                }
+            } else if (holo_json_type(value) == HOLO_JSON_REAL) {
+                double parsed = 0;
+                if (holo_json_get_real(value, &parsed)) {
+                    if (parsed == 0) parsed = 0; /* normalize -0 */
+                    snprintf(number, sizeof(number), "%.17g", parsed);
+                    type = "r";
                     text = number;
                 }
             }
@@ -926,11 +1430,17 @@ int holo_store_build_index(const char *dir, char *error, size_t error_len) {
         free((void *)entries[i].id);
     }
     free(entries);
+    int edge_rc = closed == 0
+        ? hsi_save_edge_prop_index(store, dir, error, error_len) : 0;
+    int type_rc = closed == 0
+        ? hsi_save_type_index(store, dir, error, error_len) : 0;
     holo_store_free(store);
     if (closed != 0) {
         snprintf(error, error_len, "cannot write %s", path);
         return -1;
     }
+    if (edge_rc != 0) return -1;
+    if (type_rc != 0) return -1;
     return 0;
 }
 
@@ -1353,7 +1863,15 @@ static int load_legacy_text_index(HoloStore *store, const char *dir) {
         start = end + 1;
     }
     free(text);
-    qsort(entries, count, sizeof(TextEntry), compare_text);
+    int entries_sorted = 1;
+    for (size_t i = 1; i < count; i++) {
+        if (compare_text(&entries[i - 1], &entries[i]) > 0) {
+            entries_sorted = 0;
+            break;
+        }
+    }
+    if (!entries_sorted)
+        qsort(entries, count, sizeof(TextEntry), compare_text);
     store->text_entries = entries;
     store->text_count = count;
     snprintf(store->text_key, sizeof(store->text_key), "%s", "text");

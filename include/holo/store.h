@@ -72,6 +72,11 @@ long holo_store_find_id(const HoloStore *store, const char *id);
 /* Returns the string value of props[key], or NULL when absent/not a string. */
 const char *holo_store_prop_string(const HoloStore *store, size_t index,
                                    const char *key);
+/* Property key enumeration for schema discovery.  Keys are returned in the
+ * order they appear in the node's props object; NULL when out of range. */
+size_t holo_store_prop_count(const HoloStore *store, size_t index);
+const char *holo_store_prop_key_at(const HoloStore *store, size_t index,
+                                   size_t ordinal);
 
 /*
  * Type of props[key], so callers can compare by value instead of guessing from
@@ -82,7 +87,8 @@ typedef enum {
     HOLO_PROP_NONE = 0,
     HOLO_PROP_STRING = 1,
     HOLO_PROP_INTEGER = 2,
-    HOLO_PROP_OTHER = 3
+    HOLO_PROP_OTHER = 3,
+    HOLO_PROP_REAL = 4
 } HoloPropType;
 
 HoloPropType holo_store_prop_type(const HoloStore *store, size_t index,
@@ -91,12 +97,16 @@ HoloPropType holo_store_prop_type(const HoloStore *store, size_t index,
 /* Writes the integer value of props[key]; returns 0 when absent/not an integer. */
 int holo_store_prop_integer(const HoloStore *store, size_t index, const char *key,
                             long long *out);
+/* Writes the real value of props[key]; returns 0 when absent/not a real. */
+int holo_store_prop_real(const HoloStore *store, size_t index, const char *key,
+                         double *out);
 const char *holo_store_node_id(const HoloStore *store, size_t index);
 const char *holo_store_node_type(const HoloStore *store, size_t index);
 
 /*
- * Finds nodes whose `props[key]` equals `value` (string compare; integers are
- * compared numerically when `value` parses as an integer).
+ * Finds nodes whose `props[key]` equals `value`: strings compare exactly;
+ * integers compare numerically when `value` parses as an integer; reals
+ * compare numerically when `value` parses as a finite number.
  * Writes up to `cap` indices into `out` and returns the total match count.
  */
 /* True when a loaded index serves property lookups. */
@@ -104,8 +114,8 @@ int holo_store_has_index(const HoloStore *store);
 
 /*
  * Builds index/props.json from the current nodes (derived, rebuildable).
- * Entries are sorted by key, then type, then value. String and integer props
- * are indexed; other JSON types are skipped.
+ * Entries are sorted by key, then type, then value. String, integer and real
+ * props are indexed; other JSON types are skipped.
  */
 int holo_store_build_index(const char *dir, char *error, size_t error_len);
 
@@ -238,6 +248,10 @@ size_t holo_store_edges_from_index(const HoloStore *store, const char *id,
                                    const char *label, size_t *out, size_t cap);
 size_t holo_store_edges_to_index(const HoloStore *store, const char *id,
                                  const char *label, size_t *out, size_t cap);
+/* All edge indices whose label equals `label`, via the persisted label order.
+ * Returns the total match count; fills at most `cap` indices. */
+size_t holo_store_edges_by_label_index(const HoloStore *store, const char *label,
+                                       size_t *out, size_t cap);
 int holo_store_has_edge_index(const HoloStore *store);
 
 /* Exact edge existence, O(log edges); no truncation. */
@@ -247,12 +261,40 @@ int holo_store_has_edge_from(const HoloStore *store, const char *src,
 const char *holo_store_edge_prop_string(const HoloStore *store, const char *src,
                                         const char *label, const char *dst,
                                         const char *key);
+/* Edge property enumeration/accessors by edge index. */
+size_t holo_store_edge_prop_count(const HoloStore *store, size_t index);
+const char *holo_store_edge_prop_key_at(const HoloStore *store, size_t index,
+                                        size_t ordinal);
+HoloPropType holo_store_edge_prop_type(const HoloStore *store, size_t index,
+                                       const char *key);
+const char *holo_store_edge_prop_string_at(const HoloStore *store, size_t index,
+                                           const char *key);
+int holo_store_edge_prop_integer(const HoloStore *store, size_t index,
+                                 const char *key, long long *out);
+int holo_store_edge_prop_real(const HoloStore *store, size_t index,
+                              const char *key, double *out);
 
 int holo_store_has_edge_to(const HoloStore *store, const char *dst,
                            const char *label, const char *src);
 
 size_t holo_store_find_prop(const HoloStore *store, const char *key,
                             const char *value, size_t *out, size_t cap);
+/* Numeric property lookup for REAL columns: matches JSON REAL values and
+ * numerically equal JSON INTEGER values.  Uses the loaded property index when
+ * it contains real entries, otherwise scans the Store. */
+int holo_store_has_real_prop_index(const HoloStore *store);
+size_t holo_store_find_prop_real(const HoloStore *store, const char *key,
+                                 double value, size_t *out, size_t cap);
+/* Edge-property index (index/edge_props.jsonl), if loaded: finds edge indices
+ * whose props[key] matches a string, integer or real value. */
+int holo_store_has_edge_prop_index(const HoloStore *store);
+size_t holo_store_find_edge_prop(const HoloStore *store, const char *key,
+                                 const char *value, size_t *out, size_t cap);
+/* Node-type index (index/node_types.jsonl), if loaded: finds node indices whose
+ * type equals the given text. */
+int holo_store_has_type_index(const HoloStore *store);
+size_t holo_store_find_type_index(const HoloStore *store, const char *type,
+                                  size_t *out, size_t cap);
 
 /*
  * Managed snapshots (plan tasks S1-S4)

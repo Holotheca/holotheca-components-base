@@ -421,6 +421,89 @@ int sql_parse_query(const char *sql, Query *query, char *error,
             return -1;
         }
         query->has_group = 1;
+        if (query->field_count == 2 && query->fields[1].kind == 4 &&
+            query->fields[0].kind != 4) {
+            query->aggregate = 1;
+        }
+    }
+    if (match_word(&cursor, "HAVING")) {
+        if (!query->aggregate) {
+            fail(&cursor, "HAVING requires COUNT(*)");
+            return -1;
+        }
+        if (!match_word(&cursor, "COUNT") || !eat(&cursor, '(')) {
+            fail(&cursor, "HAVING only supports COUNT comparison");
+            return -1;
+        }
+        if (!eat(&cursor, '*')) {
+            char having_col[64];
+            if (parse_ident(&cursor, having_col, sizeof(having_col)) != 0) {
+                return -1;
+            }
+        }
+        if (!eat(&cursor, ')')) {
+            fail(&cursor, "HAVING only supports COUNT(*) or COUNT(column) comparison");
+            return -1;
+        }
+        int neg_between = 0, is_between = 0;
+        if (match_word(&cursor, "NOT")) {
+            if (!match_word(&cursor, "BETWEEN")) {
+                fail(&cursor, "expected BETWEEN after HAVING COUNT(...) NOT");
+                return -1;
+            }
+            neg_between = 1;
+            is_between = 1;
+        } else if (match_word(&cursor, "BETWEEN")) {
+            is_between = 1;
+        }
+        if (is_between) {
+            char low[32], high[32];
+            if (parse_ident(&cursor, low, sizeof(low)) != 0 ||
+                !match_word(&cursor, "AND") ||
+                parse_ident(&cursor, high, sizeof(high)) != 0) {
+                fail(&cursor, "HAVING COUNT(...) BETWEEN needs two non-negative numbers");
+                return -1;
+            }
+            for (const char *p = low; *p != '\0'; p++)
+                if (!isdigit((unsigned char)*p)) {
+                    fail(&cursor, "HAVING COUNT(...) BETWEEN needs non-negative numbers");
+                    return -1;
+                }
+            for (const char *p = high; *p != '\0'; p++)
+                if (!isdigit((unsigned char)*p)) {
+                    fail(&cursor, "HAVING COUNT(...) BETWEEN needs non-negative numbers");
+                    return -1;
+                }
+            query->has_having = 1;
+            query->having_op = neg_between ? 7 : 6;
+            query->having_count = strtoll(low, NULL, 10);
+            query->having_count2 = strtoll(high, NULL, 10);
+        } else {
+        int op = -1;
+        if (match_word(&cursor, ">=")) op = 1;
+        else if (match_word(&cursor, "<=")) op = 3;
+        else if (match_word(&cursor, "!=") || match_word(&cursor, "<>")) op = 5;
+        else if (eat(&cursor, '>')) op = 0;
+        else if (eat(&cursor, '<')) op = 2;
+        else if (eat(&cursor, '=')) op = 4;
+        if (op < 0) {
+            fail(&cursor, "expected comparison operator in HAVING");
+            return -1;
+        }
+        char number[32];
+        if (parse_ident(&cursor, number, sizeof(number)) != 0) {
+            return -1;
+        }
+        for (const char *p = number; *p != '\0'; p++) {
+            if (!isdigit((unsigned char)*p)) {
+                fail(&cursor, "HAVING COUNT(*) requires a non-negative number");
+                return -1;
+            }
+        }
+        query->has_having = 1;
+        query->having_op = op;
+        query->having_count = strtoll(number, NULL, 10);
+        }
     }
     if (match_word(&cursor, "ORDER")) {
         if (!match_word(&cursor, "BY")) {

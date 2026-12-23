@@ -303,6 +303,7 @@ int main(void) {
                                  "bad-2", "missing", "indexed"};
         for (size_t i = 0; i < sizeof(subdirs) / sizeof(subdirs[0]); i++) {
             const char *files[] = {"nodes.jsonl", "edges.jsonl", "index/props.jsonl",
+                                   "index/edge_props.jsonl", "index/node_types.jsonl",
                                    "index/text.meta.json", "index/text.jsonl",
                                    "index/text-0000.bin", "index/edges.idx"};
             for (size_t f = 0; f < sizeof(files) / sizeof(files[0]); f++) {

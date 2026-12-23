@@ -342,16 +342,28 @@ static int compare_edge_dst(const void *left, const void *right) {
     return strcmp(ea->src, eb->src);
 }
 
+static int compare_edge_label(const void *left, const void *right) {
+    size_t a = *(const size_t *)left;
+    size_t b = *(const size_t *)right;
+    const Edge *ea = &edge_sort_store->edges[a];
+    const Edge *eb = &edge_sort_store->edges[b];
+    int cmp = strcmp(ea->label, eb->label);
+    if (cmp != 0) return cmp;
+    cmp = strcmp(ea->src, eb->src);
+    if (cmp != 0) return cmp;
+    return strcmp(ea->dst, eb->dst);
+}
+
 /* ---- persisted edge index ---------------------------------------------- */
 /*
- * The by_src/by_dst orders are a pure function of edges.jsonl, but they were
- * rebuilt (two qsorts) on every open. index/edges.idx caches them behind the
+ * The by_src/by_dst/by_label orders are a pure function of edges.jsonl, but
+ * they were rebuilt (qsorts) on every open. index/edges.idx caches them behind the
  * full sha256 of edges.jsonl: the cheap fingerprint was not enough, because an
  * equal-length rewrite of a src/dst in the middle of the file leaves it
  * unchanged and a stale order silently mis-orders exact lookups (M1 C1).
- * v1 files are treated as unverified and rebuilt.
+ * v1/v2 files are treated as unverified and rebuilt.
  */
-#define HOLO_EDGE_INDEX_MAGIC "HOLOEIX2"
+#define HOLO_EDGE_INDEX_MAGIC "HOLOEIX3"
 
 static int edge_index_path(char *out, size_t out_len, const char *dir) {
     char index_dir[2048];
@@ -397,36 +409,48 @@ int hsi_load_edge_index(HoloStore *store, const char *dir, const char *digest) {
     }
     size_t *by_src = (size_t *)malloc((count == 0 ? 1 : count) * sizeof(size_t));
     size_t *by_dst = (size_t *)malloc((count == 0 ? 1 : count) * sizeof(size_t));
+    size_t *by_label = (size_t *)malloc((count == 0 ? 1 : count) * sizeof(size_t));
     uint8_t *raw_src = (uint8_t *)malloc(count * 4 + 4);
     uint8_t *raw_dst = (uint8_t *)malloc(count * 4 + 4);
-    if (by_src == NULL || by_dst == NULL || raw_src == NULL || raw_dst == NULL) {
+    uint8_t *raw_label = (uint8_t *)malloc(count * 4 + 4);
+    if (by_src == NULL || by_dst == NULL || by_label == NULL ||
+        raw_src == NULL || raw_dst == NULL || raw_label == NULL) {
         free(by_src);
         free(by_dst);
+        free(by_label);
         free(raw_src);
         free(raw_dst);
+        free(raw_label);
         fclose(file);
         return 0;
     }
     ok = fread(raw_src, 4, count, file) == count &&
-         fread(raw_dst, 4, count, file) == count;
+         fread(raw_dst, 4, count, file) == count &&
+         fread(raw_label, 4, count, file) == count;
     fclose(file);
     if (!ok) {
         free(by_src);
         free(by_dst);
+        free(by_label);
         free(raw_src);
         free(raw_dst);
+        free(raw_label);
         return 0;
     }
     for (size_t i = 0; i < count; i++) {
         by_src[i] = hsi_get_u32(raw_src + i * 4);
         by_dst[i] = hsi_get_u32(raw_dst + i * 4);
+        by_label[i] = hsi_get_u32(raw_label + i * 4);
     }
     free(raw_src);
     free(raw_dst);
+    free(raw_label);
     free(store->by_src);
     free(store->by_dst);
+    free(store->by_label);
     store->by_src = by_src;
     store->by_dst = by_dst;
+    store->by_label = by_label;
     store->edge_total = count;
     return 1;
 }
@@ -457,6 +481,11 @@ void hsi_save_edge_index(HoloStore *store, const char *dir, const char *digest) 
         hsi_put_u32(raw, (uint32_t)store->by_dst[i]);
         failed = fwrite(raw, 1, 4, file) != 4;
     }
+    for (size_t i = 0; i < store->edge_total && !failed; i++) {
+        uint8_t raw[4];
+        hsi_put_u32(raw, (uint32_t)store->by_label[i]);
+        failed = fwrite(raw, 1, 4, file) != 4;
+    }
     if (fclose(file) != 0) {
         failed = 1;
     }
@@ -476,20 +505,25 @@ void hsi_build_edge_index(HoloStore *store) {
     store->edge_total = store->edge_count;
     store->by_src = (size_t *)malloc(store->edge_count * sizeof(size_t));
     store->by_dst = (size_t *)malloc(store->edge_count * sizeof(size_t));
-    if (store->by_src == NULL || store->by_dst == NULL) {
+    store->by_label = (size_t *)malloc(store->edge_count * sizeof(size_t));
+    if (store->by_src == NULL || store->by_dst == NULL || store->by_label == NULL) {
         free(store->by_src);
         free(store->by_dst);
+        free(store->by_label);
         store->by_src = NULL;
         store->by_dst = NULL;
+        store->by_label = NULL;
         return;
     }
     for (size_t i = 0; i < store->edge_count; i++) {
         store->by_src[i] = i;
         store->by_dst[i] = i;
+        store->by_label[i] = i;
     }
     edge_sort_store = store;
     qsort(store->by_src, store->edge_count, sizeof(size_t), compare_edge_src);
     qsort(store->by_dst, store->edge_count, sizeof(size_t), compare_edge_dst);
+    qsort(store->by_label, store->edge_count, sizeof(size_t), compare_edge_label);
 }
 
 int holo_store_has_edge_index(const HoloStore *store) {
@@ -555,6 +589,31 @@ size_t holo_store_edges_to_index(const HoloStore *store, const char *id,
         if (out != NULL && matches < cap) {
             out[matches] = store->by_dst[i];
         }
+        matches++;
+    }
+    return matches;
+}
+
+size_t holo_store_edges_by_label_index(const HoloStore *store, const char *label,
+                                       size_t *out, size_t cap) {
+    if (store == NULL || label == NULL || store->by_label == NULL) {
+        return 0;
+    }
+    size_t low = 0;
+    size_t high = store->edge_total;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        if (strcmp(store->edges[store->by_label[mid]].label, label) < 0) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    size_t matches = 0;
+    for (size_t i = low; i < store->edge_total; i++) {
+        const Edge *edge = &store->edges[store->by_label[i]];
+        if (strcmp(edge->label, label) != 0) break;
+        if (out != NULL && matches < cap) out[matches] = store->by_label[i];
         matches++;
     }
     return matches;
@@ -692,6 +751,69 @@ const char *holo_store_edge_prop_string(const HoloStore *store, const char *src,
     return holo_json_get_string(
         holo_json_get(holo_json_get(holo_json_root(store->edge_docs[index]), "props"), key),
         NULL);
+}
+
+static const HoloJsonValue *edge_props_at(const HoloStore *store, size_t index) {
+    if (store == NULL || index >= store->edge_count || store->edge_docs == NULL ||
+        store->edge_docs[index] == NULL)
+        return NULL;
+    return holo_json_get(holo_json_root(store->edge_docs[index]), "props");
+}
+
+size_t holo_store_edge_prop_count(const HoloStore *store, size_t index) {
+    const HoloJsonValue *props = edge_props_at(store, index);
+    if (props == NULL || holo_json_type(props) != HOLO_JSON_OBJECT) return 0;
+    return holo_json_size(props);
+}
+
+const char *holo_store_edge_prop_key_at(const HoloStore *store, size_t index,
+                                        size_t ordinal) {
+    const HoloJsonValue *props = edge_props_at(store, index);
+    if (props == NULL || holo_json_type(props) != HOLO_JSON_OBJECT ||
+        ordinal >= holo_json_size(props))
+        return NULL;
+    return holo_json_key(props, ordinal);
+}
+
+HoloPropType holo_store_edge_prop_type(const HoloStore *store, size_t index,
+                                       const char *key) {
+    const HoloJsonValue *props = edge_props_at(store, index);
+    const HoloJsonValue *value = holo_json_get(props, key);
+    if (value == NULL) return HOLO_PROP_NONE;
+    switch (holo_json_type(value)) {
+    case HOLO_JSON_STRING: return HOLO_PROP_STRING;
+    case HOLO_JSON_INTEGER: return HOLO_PROP_INTEGER;
+    case HOLO_JSON_REAL: return HOLO_PROP_REAL;
+    default: return HOLO_PROP_OTHER;
+    }
+}
+
+const char *holo_store_edge_prop_string_at(const HoloStore *store, size_t index,
+                                           const char *key) {
+    const HoloJsonValue *props = edge_props_at(store, index);
+    return holo_json_get_string(holo_json_get(props, key), NULL);
+}
+
+int holo_store_edge_prop_integer(const HoloStore *store, size_t index,
+                                 const char *key, long long *out) {
+    const HoloJsonValue *props = edge_props_at(store, index);
+    long long parsed = 0;
+    if (props == NULL || holo_json_type(holo_json_get(props, key)) != HOLO_JSON_INTEGER)
+        return 0;
+    if (!holo_json_get_integer(holo_json_get(props, key), &parsed)) return 0;
+    if (out != NULL) *out = parsed;
+    return 1;
+}
+
+int holo_store_edge_prop_real(const HoloStore *store, size_t index,
+                              const char *key, double *out) {
+    const HoloJsonValue *props = edge_props_at(store, index);
+    double parsed = 0;
+    if (props == NULL || holo_json_type(holo_json_get(props, key)) != HOLO_JSON_REAL)
+        return 0;
+    if (!holo_json_get_real(holo_json_get(props, key), &parsed)) return 0;
+    if (out != NULL) *out = parsed;
+    return 1;
 }
 
 int holo_store_has_edge_to(const HoloStore *store, const char *dst,

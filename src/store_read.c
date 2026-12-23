@@ -1,5 +1,8 @@
 #include "store_internal.h"
 
+#include <limits.h>
+#include <math.h>
+
 static HoloStore *store_open_internal(const char *dir, int read_only,
                                       char *error, size_t error_len);
 
@@ -759,20 +762,45 @@ size_t holo_store_find_prop(const HoloStore *store, const char *key,
         return 0;
     }
     if (store->entries != NULL) {
-        if (is_full_integer(value)) {
-            size_t matches = lookup_indexed(store, key, "i", value, out, cap);
-            /* A numeric literal matches BOTH integer and numeric-string
-             * properties in the full-scan implementation.  The index must
-             * return the union, not integers only when at least one exists;
-             * otherwise adding a valid index changes the result set. */
-            size_t strings = lookup_indexed(store, key, "s", value, NULL, 0);
-            if (out != NULL && cap > matches) {
-                (void)lookup_indexed(store, key, "s", value, out + matches,
-                                     cap - matches);
+        char *number_end = NULL;
+        double numeric = strtod(value, &number_end);
+        int is_numeric = number_end != value && number_end != NULL &&
+                         *number_end == '\0' && isfinite(numeric);
+        int full_integer = is_full_integer(value);
+        /* An index built before REAL entries were indexed cannot prove that
+         * numeric matches are complete; fall back to the scan below. */
+        if (!is_numeric || store->has_real_prop_index) {
+            char real_text[64];
+            real_text[0] = '\0';
+            if (is_numeric) {
+                if (numeric == 0) numeric = 0;
+                snprintf(real_text, sizeof(real_text), "%.17g", numeric);
             }
-            return matches + strings;
+            size_t string_count = lookup_indexed(store, key, "s", value, NULL, 0);
+            size_t integer_count = full_integer
+                ? lookup_indexed(store, key, "i", value, NULL, 0) : 0;
+            size_t real_count = is_numeric
+                ? lookup_indexed(store, key, "r", real_text, NULL, 0) : 0;
+            size_t written = 0;
+            if (out != NULL) {
+                if (cap > written && string_count > 0) {
+                    (void)lookup_indexed(store, key, "s", value, out + written,
+                                         cap - written);
+                    written += cap - written < string_count
+                                   ? cap - written : string_count;
+                }
+                if (full_integer && cap > written && integer_count > 0) {
+                    (void)lookup_indexed(store, key, "i", value, out + written,
+                                         cap - written);
+                    written += cap - written < integer_count
+                                   ? cap - written : integer_count;
+                }
+                if (is_numeric && cap > written && real_count > 0)
+                    (void)lookup_indexed(store, key, "r", real_text, out + written,
+                                         cap - written);
+            }
+            return string_count + integer_count + real_count;
         }
-        return lookup_indexed(store, key, "s", value, out, cap);
     }
     size_t matches = 0;
     for (size_t i = 0; i < store->node_count; i++) {
@@ -785,6 +813,57 @@ size_t holo_store_find_prop(const HoloStore *store, const char *key,
             if (out != NULL && matches < cap) {
                 out[matches] = i;
             }
+            matches++;
+        }
+    }
+    return matches;
+}
+
+int holo_store_has_real_prop_index(const HoloStore *store) {
+    return store != NULL && store->entries != NULL && store->has_real_prop_index;
+}
+
+size_t holo_store_find_prop_real(const HoloStore *store, const char *key,
+                                 double wanted, size_t *out, size_t cap) {
+    if (store == NULL || key == NULL || !isfinite(wanted)) return 0;
+    if (wanted == 0) wanted = 0; /* treat -0 and +0 alike */
+    int use_index = store->entries != NULL && store->has_real_prop_index;
+    if (use_index && wanted == floor(wanted) &&
+        (wanted < -9.0e18 || wanted > 9.0e18))
+        use_index = 0; /* keep long long conversion well-defined; scan instead */
+    if (use_index) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%.17g", wanted);
+        size_t matches = lookup_indexed(store, key, "r", buf, out, cap);
+        if (wanted == floor(wanted) && wanted >= -9.0e18 && wanted <= 9.0e18) {
+            long long integer = (long long)wanted;
+            char ibuf[32];
+            snprintf(ibuf, sizeof(ibuf), "%lld", integer);
+            size_t ints = lookup_indexed(store, key, "i", ibuf, NULL, 0);
+            if (out != NULL && cap > matches)
+                (void)lookup_indexed(store, key, "i", ibuf, out + matches,
+                                     cap - matches);
+            return matches + ints;
+        }
+        return matches;
+    }
+    size_t matches = 0;
+    for (size_t i = 0; i < store->node_count; i++) {
+        const HoloJsonValue *props =
+            holo_json_get(holo_json_root(hsi_node_document(store, i)), "props");
+        const HoloJsonValue *value = props != NULL ? holo_json_get(props, key) : NULL;
+        int equal = 0;
+        if (value != NULL && holo_json_type(value) == HOLO_JSON_REAL) {
+            double parsed = 0;
+            if (holo_json_get_real(value, &parsed) && parsed == wanted) equal = 1;
+        } else if (value != NULL && holo_json_type(value) == HOLO_JSON_INTEGER) {
+            long long parsed = 0;
+            if (holo_json_get_integer(value, &parsed) &&
+                (double)parsed == wanted)
+                equal = 1;
+        }
+        if (equal) {
+            if (out != NULL && matches < cap) out[matches] = i;
             matches++;
         }
     }
@@ -990,6 +1069,24 @@ static HoloStore *store_open_internal(const char *dir, int read_only,
         }
     }
     hsi_load_index(store, dir);
+    hsi_load_edge_prop_index(store, dir);
+    hsi_load_type_index(store, dir);
+    if (!store->read_only && !store->lazy && store->node_count > 0 &&
+        !holo_store_has_type_index(store)) {
+        char type_error[256];
+        type_error[0] = '\0';
+        if (hsi_save_type_index(store, dir, type_error, sizeof(type_error)) == 0)
+            hsi_load_type_index(store, dir);
+    }
+    if (!store->read_only && store->edge_count > 0 &&
+        !holo_store_has_edge_prop_index(store)) {
+        char edge_error[256];
+        edge_error[0] = '\0';
+        if (hsi_save_edge_prop_index(store, dir, edge_error,
+                                     sizeof(edge_error)) == 0) {
+            hsi_load_edge_prop_index(store, dir);
+        }
+    }
     hsi_load_text_index(store, dir);
     hsi_load_v1_index(store, dir);
     return store;
@@ -1050,6 +1147,19 @@ void holo_store_free(HoloStore *store) {
     free(store->edge_docs);
     free(store->by_src);
     free(store->by_dst);
+    free(store->by_label);
+    if (store->edge_entries != NULL) {
+        for (size_t i = 0; i < store->edge_entry_count; i++) {
+            free((void *)store->edge_entries[i].key);
+            free((void *)store->edge_entries[i].value);
+        }
+        free(store->edge_entries);
+    }
+    if (store->type_entries != NULL) {
+        for (size_t i = 0; i < store->type_entry_count; i++)
+            free((void *)store->type_entries[i].type);
+        free(store->type_entries);
+    }
     free(store);
 }
 
@@ -1128,6 +1238,16 @@ static int value_matches(const HoloJsonValue *value, const char *wanted) {
         long long parsed = strtoll(wanted, &end, 10);
         return end != NULL && *end == '\0' && parsed == number;
     }
+    if (holo_json_type(value) == HOLO_JSON_REAL) {
+        double number = 0;
+        if (!holo_json_get_real(value, &number)) {
+            return 0;
+        }
+        char *end = NULL;
+        double parsed = strtod(wanted, &end);
+        return end != wanted && end != NULL && *end == '\0' &&
+               isfinite(parsed) && parsed == number;
+    }
     return 0;
 }
 
@@ -1156,6 +1276,25 @@ const char *holo_store_prop_string(const HoloStore *store, size_t index,
     return holo_json_get_string(holo_json_get(props, key), NULL);
 }
 
+size_t holo_store_prop_count(const HoloStore *store, size_t index) {
+    if (store == NULL || index >= store->node_count) return 0;
+    const HoloJsonValue *props =
+        holo_json_get(holo_json_root(hsi_node_document(store, index)), "props");
+    if (props == NULL || holo_json_type(props) != HOLO_JSON_OBJECT) return 0;
+    return holo_json_size(props);
+}
+
+const char *holo_store_prop_key_at(const HoloStore *store, size_t index,
+                                   size_t ordinal) {
+    if (store == NULL || index >= store->node_count) return NULL;
+    const HoloJsonValue *props =
+        holo_json_get(holo_json_root(hsi_node_document(store, index)), "props");
+    if (props == NULL || holo_json_type(props) != HOLO_JSON_OBJECT ||
+        ordinal >= holo_json_size(props))
+        return NULL;
+    return holo_json_key(props, ordinal);
+}
+
 static const HoloJsonValue *node_prop(const HoloStore *store, size_t index,
                                       const char *key) {
     if (store == NULL || index >= store->node_count || key == NULL) {
@@ -1180,6 +1319,8 @@ HoloPropType holo_store_prop_type(const HoloStore *store, size_t index,
         return HOLO_PROP_STRING;
     case HOLO_JSON_INTEGER:
         return HOLO_PROP_INTEGER;
+    case HOLO_JSON_REAL:
+        return HOLO_PROP_REAL;
     default:
         return HOLO_PROP_OTHER;
     }
@@ -1198,6 +1339,16 @@ int holo_store_prop_integer(const HoloStore *store, size_t index,
     if (out != NULL) {
         *out = parsed;
     }
+    return 1;
+}
+
+int holo_store_prop_real(const HoloStore *store, size_t index,
+                         const char *key, double *out) {
+    const HoloJsonValue *value = node_prop(store, index, key);
+    if (value == NULL || holo_json_type(value) != HOLO_JSON_REAL) return 0;
+    double parsed = 0;
+    if (!holo_json_get_real(value, &parsed)) return 0;
+    if (out != NULL) *out = parsed;
     return 1;
 }
 

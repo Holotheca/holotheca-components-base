@@ -53,6 +53,18 @@ typedef struct IndexEntry {
     const char *id;
 } IndexEntry;
 
+typedef struct EdgeIndexEntry {
+    const char *key;
+    const char *type; /* "s", "i" or "r" */
+    const char *value;
+    size_t edge;
+} EdgeIndexEntry;
+
+typedef struct TypeIndexEntry {
+    const char *type;
+    size_t node;
+} TypeIndexEntry;
+
 typedef struct IdEntry {
     const char *id;
     size_t index;
@@ -80,6 +92,11 @@ struct HoloStore {
     HoloJson *index_document;
     IndexEntry *entries;
     size_t entry_count;
+    int has_real_prop_index;
+    EdgeIndexEntry *edge_entries;
+    size_t edge_entry_count;
+    TypeIndexEntry *type_entries;
+    size_t type_entry_count;
     IdEntry *ids;
     TextEntry *text_entries;
     size_t text_count;
@@ -90,6 +107,7 @@ struct HoloStore {
     HoloJson **edge_docs;
     size_t *by_src;
     size_t *by_dst;
+    size_t *by_label;
     /* Large-node-set mode: lines are parsed on demand instead of at open, so a
      * multi-gigabyte nodes.jsonl does not have to fit in memory (item 3a). */
     int lazy;
@@ -209,6 +227,12 @@ int hsi_load_edge_index(HoloStore *store, const char *dir, const char *digest);
 void hsi_save_edge_index(HoloStore *store, const char *dir,
                          const char *digest);
 void hsi_load_index(HoloStore *store, const char *dir);
+void hsi_load_edge_prop_index(HoloStore *store, const char *dir);
+void hsi_load_type_index(HoloStore *store, const char *dir);
+int hsi_save_type_index(HoloStore *store, const char *dir,
+                        char *error, size_t error_len);
+int hsi_save_edge_prop_index(HoloStore *store, const char *dir,
+                             char *error, size_t error_len);
 void hsi_load_text_index(HoloStore *store, const char *dir);
 void hsi_load_v1_index(HoloStore *store, const char *dir);
 int hsi_backend_from_env(void);

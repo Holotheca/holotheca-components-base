@@ -88,7 +88,7 @@ static void cleanup_generation(const char *root, int number) {
     remove_if(path);
     snprintf(path, sizeof(path), "%s/data/edges.jsonl", gen);
     remove_if(path);
-    const char *index_files[] = {"text.meta.json", "props.jsonl", "nodes.catalog",
+    const char *index_files[] = {"text.meta.json", "props.jsonl", "edge_props.jsonl", "node_types.jsonl", "nodes.catalog",
                                  "edges.idx", "text.jsonl"};
     for (size_t i = 0; i < sizeof(index_files) / sizeof(index_files[0]); i++) {
         snprintf(path, sizeof(path), "%s/data/index/%s", gen, index_files[i]);
@@ -129,7 +129,7 @@ static void cleanup_root(const char *root) {
                  staging, i);
         remove_if(path);
     }
-    const char *index_files[] = {"text.meta.json", "props.jsonl", "nodes.catalog",
+    const char *index_files[] = {"text.meta.json", "props.jsonl", "edge_props.jsonl", "node_types.jsonl", "nodes.catalog",
                                  "edges.idx", "text.jsonl"};
     for (size_t i = 0; i < sizeof(index_files) / sizeof(index_files[0]); i++) {
         snprintf(path, sizeof(path), "%s/data/index/%s", staging, index_files[i]);
@@ -889,7 +889,7 @@ static void test_reclaim_protection_open(const char *base) {
 static void remove_read_fixture(const char *dir) {
     char path[1400];
     const char *files[] = {"nodes.jsonl", "edges.jsonl", "index/text.jsonl",
-                           "index/props.jsonl", "index/edges.idx",
+                           "index/props.jsonl", "index/edge_props.jsonl", "index/node_types.jsonl", "index/edges.idx",
                            "index/nodes.catalog", "index/text.meta.json"};
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
         snprintf(path, sizeof(path), "%s/%s", dir, files[i]);

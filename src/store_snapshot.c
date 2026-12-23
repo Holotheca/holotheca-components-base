@@ -524,6 +524,10 @@ static int snap_collect(const char *gen_dir, SnapBuilder *builder, char *error,
                       error_len) != 0 ||
         snap_add_file(builder, gen_dir, "data/index/props.jsonl", error,
                       error_len) != 0 ||
+        snap_add_file(builder, gen_dir, "data/index/edge_props.jsonl", error,
+                      error_len) != 0 ||
+        snap_add_file(builder, gen_dir, "data/index/node_types.jsonl", error,
+                      error_len) != 0 ||
         snap_add_file(builder, gen_dir, "data/index/nodes.catalog", error,
                       error_len) != 0 ||
         snap_add_file(builder, gen_dir, "data/index/edges.idx", error,

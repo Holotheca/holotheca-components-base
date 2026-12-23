@@ -54,6 +54,26 @@ typedef struct HoloBundleAttachment {
     const char *sha256;
 } HoloBundleAttachment;
 
+/* Process-wide counters for physical block loads performed by bundle readers.
+ * Cache hits are counted separately and do not add to the byte counters. */
+typedef struct HoloBundleReadStats {
+    uint64_t blocks_loaded;
+    uint64_t cache_hits;
+    uint64_t block_header_bytes;
+    uint64_t stored_payload_bytes;
+    uint64_t raw_block_bytes;
+    uint64_t raw_blocks;
+    uint64_t compressed_blocks;
+} HoloBundleReadStats;
+
+void holo_bundle_read_stats_reset(void);
+void holo_bundle_read_stats(HoloBundleReadStats *out);
+/* When HOLO_SQL_IO_STATS is set to a non-empty value, begin resets the
+ * counters and end prints one JSON object to stderr.  Both are no-ops
+ * otherwise; they are convenience hooks for measurement harnesses. */
+int holo_bundle_io_stats_begin(void);
+void holo_bundle_io_stats_end(void);
+
 /* Opens the single file, validates header/footer/catalog and structural
  * ranges, and caches the parsed catalog.  Returns 0 on success. */
 int holo_bundle_open(const char *path, HoloBundle **out, char *error,
@@ -61,6 +81,9 @@ int holo_bundle_open(const char *path, HoloBundle **out, char *error,
 void holo_bundle_close(HoloBundle *bundle);
 
 const char *holo_bundle_package_id(const HoloBundle *bundle);
+/* Hex SHA-256 of the embedded catalog bytes (the version identity bound by
+ * the header/footer).  Writes 64 lowercase hex digits and a NUL. */
+void holo_bundle_catalog_digest(const HoloBundle *bundle, char out[65]);
 uint64_t holo_bundle_file_size(const HoloBundle *bundle);
 uint64_t holo_bundle_block_count(const HoloBundle *bundle);
 

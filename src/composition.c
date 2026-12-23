@@ -577,6 +577,11 @@ static int json_value_emit(StrBuf *sb, const HoloJsonValue *v) {
         holo_json_get_integer(v, &n);
         return sb_printf(sb, "%lld", n);
     }
+    case HOLO_JSON_REAL: {
+        double real = 0;
+        holo_json_get_real(v, &real);
+        return sb_printf(sb, "%.17g", real);
+    }
     case HOLO_JSON_STRING: {
         size_t len = 0;
         const char *s = holo_json_get_string(v, &len);

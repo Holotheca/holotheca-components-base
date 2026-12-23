@@ -24,6 +24,7 @@ AccessPlan sql_plan_access(const Query *query, const HoloStore *store) {
         return ACCESS_FULL_SCAN;
     }
     int has_prop = 0;
+    int has_type = 0;
     int has_match = 0;
     int has_edge = 0;
     for (size_t c = 0; c < query->cond_count; c++) {
@@ -32,12 +33,17 @@ AccessPlan sql_plan_access(const Query *query, const HoloStore *store) {
             has_match = 1;
         } else if (cond->is_edge) {
             has_edge = 1;
-        } else if (!cond->is_type) {
+        } else if (cond->is_type) {
+            has_type = 1;
+        } else {
             has_prop = 1;
         }
     }
     if (has_prop && holo_store_has_index(store)) {
         return ACCESS_PROP_INDEX;
+    }
+    if (has_type && holo_store_has_type_index(store)) {
+        return ACCESS_TYPE_INDEX;
     }
     if (has_match && holo_store_has_text_index(store)) {
         return ACCESS_TEXT_INDEX;
@@ -56,6 +62,8 @@ const char *sql_plan_access_name(AccessPlan plan) {
         return "text_index";
     case ACCESS_EDGE_INDEX:
         return "edge_index";
+    case ACCESS_TYPE_INDEX:
+        return "type_index";
     default:
         return "full_scan";
     }

@@ -378,7 +378,7 @@ int main(void) {
 
     {
         const char *files[] = {
-            "nodes.jsonl", "edges.jsonl", "index/props.jsonl",
+            "nodes.jsonl", "edges.jsonl", "index/props.jsonl", "index/edge_props.jsonl", "index/node_types.jsonl",
             "index/text.meta.json", "index/text-0000.bin", "index/edges.idx"
         };
         for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {

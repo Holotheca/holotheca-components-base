@@ -98,6 +98,63 @@ struct HoloBundle {
     size_t index_count;
 };
 
+static uint64_t g_bundle_io_blocks_loaded = 0;
+static uint64_t g_bundle_io_cache_hits = 0;
+static uint64_t g_bundle_io_block_header_bytes = 0;
+static uint64_t g_bundle_io_stored_payload_bytes = 0;
+static uint64_t g_bundle_io_raw_block_bytes = 0;
+static uint64_t g_bundle_io_raw_blocks = 0;
+static uint64_t g_bundle_io_compressed_blocks = 0;
+static int g_bundle_io_report_enabled = 0;
+
+void holo_bundle_read_stats_reset(void) {
+    g_bundle_io_blocks_loaded = 0;
+    g_bundle_io_cache_hits = 0;
+    g_bundle_io_block_header_bytes = 0;
+    g_bundle_io_stored_payload_bytes = 0;
+    g_bundle_io_raw_block_bytes = 0;
+    g_bundle_io_raw_blocks = 0;
+    g_bundle_io_compressed_blocks = 0;
+}
+
+void holo_bundle_read_stats(HoloBundleReadStats *out) {
+    if (out == NULL) return;
+    memset(out, 0, sizeof(*out));
+    out->blocks_loaded = g_bundle_io_blocks_loaded;
+    out->cache_hits = g_bundle_io_cache_hits;
+    out->block_header_bytes = g_bundle_io_block_header_bytes;
+    out->stored_payload_bytes = g_bundle_io_stored_payload_bytes;
+    out->raw_block_bytes = g_bundle_io_raw_block_bytes;
+    out->raw_blocks = g_bundle_io_raw_blocks;
+    out->compressed_blocks = g_bundle_io_compressed_blocks;
+}
+
+int holo_bundle_io_stats_begin(void) {
+    const char *setting = getenv("HOLO_SQL_IO_STATS");
+    g_bundle_io_report_enabled =
+        setting != NULL && setting[0] != '\0';
+    if (g_bundle_io_report_enabled) holo_bundle_read_stats_reset();
+    return g_bundle_io_report_enabled;
+}
+
+void holo_bundle_io_stats_end(void) {
+    if (!g_bundle_io_report_enabled) return;
+    g_bundle_io_report_enabled = 0;
+    fprintf(stderr,
+            "{\"io_stats\":{\"blocks_loaded\":%llu,\"cache_hits\":%llu,"
+            "\"block_header_bytes\":%llu,\"stored_payload_bytes\":%llu,"
+            "\"raw_block_bytes\":%llu,\"raw_blocks\":%llu,"
+            "\"compressed_blocks\":%llu}}\n",
+            (unsigned long long)g_bundle_io_blocks_loaded,
+            (unsigned long long)g_bundle_io_cache_hits,
+            (unsigned long long)g_bundle_io_block_header_bytes,
+            (unsigned long long)g_bundle_io_stored_payload_bytes,
+            (unsigned long long)g_bundle_io_raw_block_bytes,
+            (unsigned long long)g_bundle_io_raw_blocks,
+            (unsigned long long)g_bundle_io_compressed_blocks);
+    fflush(stderr);
+}
+
 static int fail(char *error, size_t error_len, const char *message) {
     if (error != NULL && error_len > 0) snprintf(error, error_len, "%s", message);
     return -1;
@@ -160,6 +217,7 @@ static int get_block(const HoloBundle *bundle, uint64_t index,
     if (index >= b->block_count) return fail(error, error_len, "logical block index out of range");
     for (int i = 0; i < BUNDLE_CACHE_SLOTS; i++) {
         if (b->cache[i].valid && b->cache[i].block == index) {
+            g_bundle_io_cache_hits++;
             *data = b->cache[i].data;
             *len = b->cache[i].len;
             return 0;
@@ -206,6 +264,12 @@ static int get_block(const HoloBundle *bundle, uint64_t index,
     }
     free(payload);
     if (holo_crc32(dst, raw_len) != crc) return fail(error, error_len, "block CRC mismatch");
+    g_bundle_io_blocks_loaded++;
+    g_bundle_io_block_header_bytes += sizeof(hdr);
+    g_bundle_io_stored_payload_bytes += stored_len;
+    g_bundle_io_raw_block_bytes += raw_len;
+    if (codec == 0) g_bundle_io_raw_blocks++;
+    else g_bundle_io_compressed_blocks++;
     b->cache[slot].block = index;
     b->cache[slot].len = raw_len;
     b->cache[slot].valid = 1;
@@ -514,6 +578,12 @@ void holo_bundle_close(HoloBundle *bundle) {
 
 const char *holo_bundle_package_id(const HoloBundle *bundle) {
     return bundle == NULL ? NULL : bundle->package_id;
+}
+
+void holo_bundle_catalog_digest(const HoloBundle *bundle, char out[65]) {
+    if (out == NULL) return;
+    if (bundle == NULL) { out[0] = '\0'; return; }
+    holo_sha256_hex_digest(bundle->catalog_sha, out);
 }
 uint64_t holo_bundle_file_size(const HoloBundle *bundle) { return bundle == NULL ? 0 : bundle->file_size; }
 uint64_t holo_bundle_block_count(const HoloBundle *bundle) { return bundle == NULL ? 0 : bundle->block_count; }
@@ -1068,6 +1138,479 @@ static int btxt_decode(const unsigned char *p, size_t n, uint32_t docs,
 bad:
     for (uint32_t i = 0; i < docs; i++) free(d[i].pos);
     free(d); return -1;
+}
+
+/* ---- native index query helpers (read-only, shared with holo-query) ----- */
+
+int hq_bundle_lookup_row(const HoloBundle *bundle,
+                         const HoloBundleTable *table, const char *column,
+                         const HoloBundleValue *key, size_t *row_out,
+                         char *error, size_t error_len) {
+    if (bundle == NULL || table == NULL || column == NULL || key == NULL ||
+        row_out == NULL)
+        return fail(error, error_len, "invalid native lookup arguments");
+    const HoloBundleNativeIndex *ix = NULL;
+    for (size_t i = 0; i < bundle->index_count; i++) {
+        const HoloBundleNativeIndex *cand = &bundle->indexes[i];
+        if (strcmp(cand->kind, "primary_key") == 0 &&
+            strcmp(cand->encoding, "hidx1") == 0 &&
+            strcmp(cand->table, table->name) == 0 &&
+            strcmp(cand->column, column) == 0) {
+            ix = cand;
+            break;
+        }
+    }
+    if (ix == NULL) return fail(error, error_len, "no native primary-key index");
+    int have_col = 0;
+    for (size_t c = 0; c < table->col_count; c++)
+        if (strcmp(table->columns[c].name, column) == 0) have_col = 1;
+    if (!have_col) return fail(error, error_len, "native index names an unknown column");
+    if (ix->key_type == NULL) return fail(error, error_len, "native index has no key type");
+    int want_int = strcmp(ix->key_type, "integer") == 0;
+    if (want_int && key->type != HOLO_BUNDLE_INTEGER)
+        return fail(error, error_len, "native integer index requires an integer key");
+    if (!want_int && key->type != HOLO_BUNDLE_TEXT)
+        return fail(error, error_len, "native text index requires a text key");
+    /* Full-digest verification for indexes that fit in the query workspace.
+     * Larger blobs use the bounded logical reader (block CRC checked). */
+    if (ix->length > 256ULL * 1024 * 1024)
+        return fail(error, error_len, "native primary-key index exceeds lookup workspace");
+    if (ix->length < 24) return fail(error, error_len, "native index is truncated");
+    unsigned char *blob = (unsigned char *)malloc((size_t)ix->length);
+    if (blob == NULL) return fail(error, error_len, "out of memory reading native index");
+    if (read_logical(bundle, ix->logical_offset, blob, (size_t)ix->length,
+                     error, error_len) != 0) {
+        free(blob);
+        return -1;
+    }
+    char hex[65];
+    holo_sha256_hex(blob, (size_t)ix->length, hex);
+    if (strcmp(hex, ix->sha256) != 0) {
+        free(blob);
+        return fail(error, error_len, "native index SHA-256 mismatch");
+    }
+    if (memcmp(blob, "HIDX1\0\0\0", 8) != 0 || rd32(blob + 8) != 1 ||
+        rd32(blob + 12) != 1 || rd64(blob + 16) != ix->entry_count) {
+        free(blob);
+        return fail(error, error_len, "native index header mismatch");
+    }
+    uint64_t count = ix->entry_count;
+    uint64_t entries_start = ix->entries_start;
+    if (count > (ix->length - 24) / 8 - 1 ||
+        entries_start > ix->length) {
+        free(blob);
+        return fail(error, error_len, "native index geometry mismatch");
+    }
+    if (rd64(blob + 24) != 0 ||
+        (count > 0 && rd64(blob + 24 + count * 8) > ix->length - entries_start)) {
+        free(blob);
+        return fail(error, error_len, "native index directory bounds");
+    }
+    int rc = 1;
+    uint64_t low = 0, high = count;
+    while (low < high) {
+        uint64_t mid = low + (high - low) / 2;
+        uint64_t a = rd64(blob + 24 + mid * 8);
+        uint64_t c = rd64(blob + 24 + (mid + 1) * 8);
+        if (a > c || c > ix->length - entries_start) {
+            fail(error, error_len, "native index entry bounds");
+            rc = -1;
+            break;
+        }
+        const unsigned char *e = blob + entries_start + a;
+        uint64_t elen = c - a;
+        int cmp = 0;
+        uint64_t row_at = 0;
+        if (want_int) {
+            if (elen != 16) { fail(error, error_len, "native integer entry width"); rc = -1; break; }
+            int64_t got = 0;
+            for (int j = 7; j >= 0; j--) got = (int64_t)(((uint64_t)got << 8) | e[j]);
+            cmp = got < key->integer ? -1 : (got > key->integer ? 1 : 0);
+            row_at = 8;
+        } else {
+            if (elen < 12) { fail(error, error_len, "native text entry width"); rc = -1; break; }
+            uint32_t klen = rd32(e);
+            if ((uint64_t)klen + 12 != elen) { fail(error, error_len, "native text entry length"); rc = -1; break; }
+            size_t common = klen < key->len ? klen : key->len;
+            cmp = common == 0 ? 0 : memcmp(e + 4, key->bytes, common);
+            if (cmp == 0) cmp = klen < key->len ? -1 : (klen > key->len ? 1 : 0);
+            row_at = 4 + klen;
+        }
+        if (cmp < 0) low = mid + 1;
+        else if (cmp > 0) high = mid;
+        else {
+            uint64_t row = rd64(e + row_at);
+            if (row >= table->row_count) {
+                fail(error, error_len, "native index row out of range");
+                rc = -1;
+            } else {
+                *row_out = (size_t)row;
+                rc = 1;
+            }
+            break;
+        }
+    }
+    free(blob);
+    if (rc == 1) return 1;
+    if (rc == -1) return -1;
+    return 0;
+}
+
+typedef struct HqBtxtTerms {
+    BtxtDoc **found;
+    uint32_t *counts;
+    size_t nterms;
+} HqBtxtTerms;
+
+static void hq_btxt_terms_free(HqBtxtTerms *t) {
+    if (t->found != NULL) {
+        for (size_t i = 0; i < t->nterms; i++) {
+            if (t->found[i] != NULL) {
+                for (uint32_t d = 0; d < t->counts[i]; d++) free(t->found[i][d].pos);
+                free(t->found[i]);
+            }
+        }
+        free(t->found);
+    }
+    free(t->counts);
+    memset(t, 0, sizeof(*t));
+}
+
+static int hq_btxt_paged_term(const HoloBundle *b,
+                              const HoloBundleNativeIndex *ix,
+                              uint64_t terms_n, uint64_t post_base,
+                              uint64_t ds, const char *token,
+                              BtxtDoc **docs_out, uint32_t *count_out,
+                              int *absent, char *error, size_t elen) {
+    size_t tl = strlen(token);
+    uint64_t lo = 0, hi = terms_n;
+    *absent = 0;
+    while (lo < hi) {
+        uint64_t mid = lo + (hi - lo) / 2;
+        unsigned char ob[8];
+        if (read_logical(b, ix->logical_offset + 40 + mid * 8, ob, 8,
+                         error, elen) != 0) return -1;
+        uint64_t eo = rd64(ob);
+        if (eo > post_base - ds || post_base - ds - eo < 22)
+            return fail(error, elen, "native fulltext dictionary bounds");
+        unsigned char th[24];
+        if (read_logical(b, ix->logical_offset + ds + eo, th, 22,
+                         error, elen) != 0) return -1;
+        uint32_t el = rd16(th);
+        if (eo + 22 + el > post_base - ds)
+            return fail(error, elen, "native fulltext term bounds");
+        unsigned char *eb = (unsigned char *)malloc(22 + el);
+        if (!eb) return fail(error, elen, "out of memory reading term");
+        if (read_logical(b, ix->logical_offset + ds + eo, eb, 22 + el,
+                         error, elen) != 0) {
+            free(eb);
+            return -1;
+        }
+        size_t common = el < tl ? el : tl;
+        int cmp = memcmp(eb + 2, token, common);
+        if (cmp == 0) cmp = el < tl ? -1 : (el > tl ? 1 : 0);
+        if (cmp < 0) { lo = mid + 1; free(eb); continue; }
+        if (cmp > 0) { hi = mid; free(eb); continue; }
+        uint64_t po = rd64(eb + 2 + el);
+        uint32_t nd = rd32(eb + 10 + el);
+        uint32_t occ = rd32(eb + 14 + el);
+        uint32_t plen = rd32(eb + 18 + el);
+        free(eb);
+        if (po > ix->length - post_base || plen > ix->length - post_base - po)
+            return fail(error, elen, "native fulltext posting bounds");
+        if (plen > 256u * 1024u * 1024u)
+            return fail(error, elen, "native fulltext posting exceeds query workspace");
+        unsigned char *pbuf = (unsigned char *)malloc(plen ? plen : 1);
+        if (!pbuf) return fail(error, elen, "out of memory reading postings");
+        if (read_logical(b, ix->logical_offset + post_base + po, pbuf, plen,
+                         error, elen) != 0) {
+            free(pbuf);
+            return -1;
+        }
+        int dr = btxt_decode(pbuf, plen, nd, occ, ix->doc_count, docs_out);
+        free(pbuf);
+        if (dr != 0)
+            return fail(error, elen, dr == -2 ? "posting exceeds bounded query workspace"
+                                              : "native fulltext posting corruption");
+        *count_out = nd;
+        return 0;
+    }
+    *absent = 1;
+    return 0;
+}
+
+static int hq_btxt_find_doc(const BtxtDoc *docs, uint32_t count, uint64_t row,
+                            uint32_t *index_out) {
+    uint32_t lo = 0, hi = count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (docs[mid].row == row) { *index_out = mid; return 1; }
+        if (docs[mid].row < row) lo = mid + 1;
+        else hi = mid;
+    }
+    return 0;
+}
+
+/* Boolean token/phrase/near query against the native htxt1 blob.  Returns
+ * rows sorted ascending.  Missing/corrupt/oversized index is reported as -1
+ * so the caller can choose the semantic-equivalent scan fallback. */
+int hq_bundle_text_search(const HoloBundle *bundle,
+                          const HoloBundleTable *table, const char *column,
+                          const char *query, int mode, size_t gap,
+                          size_t **rows_out, size_t *count_out,
+                          char *error, size_t error_len) {
+    if (bundle == NULL || table == NULL || column == NULL || query == NULL ||
+        rows_out == NULL || count_out == NULL)
+        return fail(error, error_len, "invalid native fulltext arguments");
+    if (mode < 0 || mode > 2) return fail(error, error_len, "invalid native fulltext mode");
+    *rows_out = NULL;
+    *count_out = 0;
+    const HoloBundleNativeIndex *ix = NULL;
+    for (size_t i = 0; i < bundle->index_count; i++) {
+        const HoloBundleNativeIndex *cand = &bundle->indexes[i];
+        if (strcmp(cand->kind, "fulltext") == 0 &&
+            strcmp(cand->encoding, "htxt1") == 0 &&
+            strcmp(cand->table, table->name) == 0 &&
+            strcmp(cand->column, column) == 0) {
+            ix = cand;
+            break;
+        }
+    }
+    if (ix == NULL) return fail(error, error_len, "no native fulltext index");
+    if (ix->doc_count != table->row_count)
+        return fail(error, error_len, "native fulltext doc_count differs from table row count");
+    if (ix->length < 40) return fail(error, error_len, "native fulltext blob is truncated");
+    HoloIndexTokenList q = {0};
+    if (holo_index_tokenize_all(query, &q) != 0 || q.count == 0) {
+        holo_index_token_list_free(&q);
+        return fail(error, error_len, "invalid or empty fulltext query");
+    }
+    HqBtxtTerms terms;
+    memset(&terms, 0, sizeof(terms));
+    terms.nterms = q.count;
+    terms.found = (BtxtDoc **)calloc(q.count, sizeof(BtxtDoc *));
+    terms.counts = (uint32_t *)calloc(q.count, sizeof(uint32_t));
+    int rc = -1, absent = 0;
+    unsigned char *blob = NULL;
+    uint64_t terms_n = 0, post_base = 0, ds = 0;
+    if (terms.found == NULL || terms.counts == NULL) {
+        fail(error, error_len, "out of memory in fulltext query");
+        goto cleanup;
+    }
+    if (ix->length <= 64ULL * 1024 * 1024) {
+        blob = (unsigned char *)malloc((size_t)ix->length);
+        if (!blob) { fail(error, error_len, "out of memory reading fulltext index"); goto cleanup; }
+        if (read_logical(bundle, ix->logical_offset, blob, (size_t)ix->length,
+                         error, error_len) != 0) goto cleanup;
+        char hex[65];
+        holo_sha256_hex(blob, (size_t)ix->length, hex);
+        if (strcmp(hex, ix->sha256) != 0) {
+            fail(error, error_len, "native fulltext SHA-256 mismatch");
+            goto cleanup;
+        }
+        if (memcmp(blob, "HTXT1\0\0\0", 8) != 0 || rd32(blob + 8) != 1 ||
+            rd32(blob + 12) != 0 || rd64(blob + 16) != ix->doc_count ||
+            rd64(blob + 24) != ix->term_count) {
+            fail(error, error_len, "native fulltext header mismatch");
+            goto cleanup;
+        }
+        terms_n = rd64(blob + 24);
+        post_base = rd64(blob + 32);
+        ds = 40 + (terms_n + 1) * 8;
+        if (terms_n > (ix->length - 40) / 8 - 1 || ds > post_base ||
+            post_base > ix->length) {
+            fail(error, error_len, "native fulltext geometry mismatch");
+            goto cleanup;
+        }
+        for (size_t t = 0; t < q.count; t++) {
+            uint64_t pb = 0, po = 0;
+            uint32_t docs = 0, occ = 0, plen = 0;
+            int tr = btxt_term(blob, (size_t)ix->length, q.tokens[t], &pb, &po,
+                               &docs, &occ, &plen);
+            if (tr < 0) {
+                fail(error, error_len, "fulltext dictionary corruption");
+                goto cleanup;
+            }
+            if (tr > 0) { absent = 1; break; }
+            int dr = btxt_decode(blob + pb + po, plen, docs, occ, ix->doc_count,
+                                 &terms.found[t]);
+            if (dr != 0) {
+                fail(error, error_len, dr == -2 ? "posting exceeds bounded query workspace"
+                                                : "native fulltext posting corruption");
+                goto cleanup;
+            }
+            terms.counts[t] = docs;
+        }
+    } else {
+        unsigned char h[40];
+        if (read_logical(bundle, ix->logical_offset, h, sizeof(h), error, error_len) != 0)
+            goto cleanup;
+        if (memcmp(h, "HTXT1\0\0\0", 8) != 0 || rd32(h + 8) != 1 ||
+            rd32(h + 12) != 0 || rd64(h + 16) != ix->doc_count) {
+            fail(error, error_len, "native fulltext header mismatch");
+            goto cleanup;
+        }
+        terms_n = rd64(h + 24);
+        post_base = rd64(h + 32);
+        ds = 40 + (terms_n + 1) * 8;
+        if (terms_n > (ix->length - 40) / 8 - 1 || ds > post_base ||
+            post_base > ix->length) {
+            fail(error, error_len, "native fulltext geometry mismatch");
+            goto cleanup;
+        }
+        for (size_t t = 0; t < q.count; t++) {
+            uint32_t nd = 0;
+            int ab = 0;
+            if (hq_btxt_paged_term(bundle, ix, terms_n, post_base, ds,
+                                   q.tokens[t], &terms.found[t], &nd, &ab,
+                                   error, error_len) != 0)
+                goto cleanup;
+            if (ab) { absent = 1; break; }
+            terms.counts[t] = nd;
+        }
+    }
+    if (absent) {
+        *rows_out = NULL;
+        *count_out = 0;
+        rc = 0;
+        goto cleanup;
+    }
+    {
+        size_t cap = 64, count = 0;
+        size_t *rows = (size_t *)malloc(cap * sizeof(size_t));
+        if (rows == NULL) { fail(error, error_len, "out of memory recording hits"); goto cleanup; }
+        for (uint32_t i = 0; i < terms.counts[0]; i++) {
+            uint64_t row = terms.found[0][i].row;
+            int hit = 0;
+            if (mode == 0) {
+                hit = 1;
+                for (size_t t = 1; t < q.count && hit; t++) {
+                    uint32_t at = 0;
+                    if (!hq_btxt_find_doc(terms.found[t], terms.counts[t], row, &at)) hit = 0;
+                }
+            } else if (mode == 1) {
+                const BtxtDoc *d0 = &terms.found[0][i];
+                for (uint32_t k = 0; k < d0->freq && !hit; k++) {
+                    uint32_t start = d0->pos[k];
+                    int ok = 1;
+                    for (size_t t = 1; t < q.count && ok; t++) {
+                        uint32_t at = 0;
+                        if (!hq_btxt_find_doc(terms.found[t], terms.counts[t], row, &at)) {
+                            ok = 0;
+                            break;
+                        }
+                        const BtxtDoc *dt = &terms.found[t][at];
+                        int found = 0;
+                        for (uint32_t kk = 0; kk < dt->freq; kk++) {
+                            if (dt->pos[kk] == start + (uint32_t)t) { found = 1; break; }
+                        }
+                        if (!found) ok = 0;
+                    }
+                    if (ok) hit = 1;
+                }
+            } else {
+                /* NEAR: all query tokens fit in a window of `gap` positions. */
+                if (gap >= q.count && gap > 0) {
+                    /* Build per-token doc pointers for this row. */
+                    const BtxtDoc **docs = (const BtxtDoc **)calloc(q.count, sizeof(BtxtDoc *));
+                    uint32_t *nexti = (uint32_t *)calloc(q.count, sizeof(uint32_t));
+                    size_t *uniq = (size_t *)calloc(q.count, sizeof(size_t));
+                    size_t *need = (size_t *)calloc(q.count, sizeof(size_t));
+                    size_t *have = (size_t *)calloc(q.count, sizeof(size_t));
+                    if (docs && nexti && uniq && need && have) {
+                        int all = 1;
+                        for (size_t t = 0; t < q.count; t++) {
+                            uint32_t at = 0;
+                            if (!hq_btxt_find_doc(terms.found[t], terms.counts[t], row, &at)) {
+                                all = 0;
+                                break;
+                            }
+                            docs[t] = &terms.found[t][at];
+                        }
+                        size_t nun = 0;
+                        for (size_t t = 0; t < q.count; t++) {
+                            size_t u = 0;
+                            while (u < nun && strcmp(q.tokens[uniq[u]], q.tokens[t]) != 0) u++;
+                            if (u == nun) uniq[nun++] = t;
+                            need[u]++;
+                        }
+                        if (all) {
+                            /* merge the sorted occurrence streams by position */
+                            size_t covered = 0;
+                            uint32_t window[64];
+                            size_t wleft = 0, wright = 0;
+                            size_t *window_u = (size_t *)malloc(64 * sizeof(size_t));
+                            if (window_u != NULL && q.count <= 64) {
+                                while (1) {
+                                    int best_t = -1;
+                                    uint32_t best_pos = UINT32_MAX;
+                                    for (size_t t = 0; t < q.count; t++) {
+                                        if (nexti[t] < docs[t]->freq) {
+                                            uint32_t p = docs[t]->pos[nexti[t]];
+                                            if (best_t < 0 || p < best_pos) { best_t = (int)t; best_pos = p; }
+                                        }
+                                    }
+                                    if (best_t < 0) break;
+                                    uint32_t p = best_pos;
+                                    size_t u = 0;
+                                    while (u < nun && strcmp(q.tokens[uniq[u]], q.tokens[best_t]) != 0) u++;
+                                    nexti[best_t]++;
+                                    if (wright - wleft >= 64) {
+                                        /* keep window bounded by dropping oldest entries */
+                                        size_t drop = wright - wleft >= 64 ? wleft + 1 : wleft;
+                                        while (wleft < drop) {
+                                            size_t ou = window_u[wleft % 64];
+                                            if (have[ou] <= need[ou]) covered--;
+                                            have[ou]--;
+                                            wleft++;
+                                        }
+                                    }
+                                    window[wright % 64] = p;
+                                    window_u[wright % 64] = u;
+                                    wright++;
+                                    if (have[u] < need[u]) covered++;
+                                    have[u]++;
+                                    while (covered == q.count) {
+                                        size_t span = (size_t)window[(wright - 1) % 64] -
+                                                      (size_t)window[wleft % 64];
+                                        if (span < gap) { hit = 1; break; }
+                                        size_t ou = window_u[wleft % 64];
+                                        if (have[ou] <= need[ou]) covered--;
+                                        have[ou]--;
+                                        wleft++;
+                                    }
+                                    if (hit) break;
+                                }
+                            }
+                            free(window_u);
+                        }
+                    }
+                    free(docs); free(nexti); free(uniq); free(need); free(have);
+                }
+            }
+            if (hit) {
+                if (count == cap) {
+                    size_t next = cap * 2;
+                    size_t *grown = (size_t *)realloc(rows, next * sizeof(size_t));
+                    if (grown == NULL) {
+                        free(rows);
+                        fail(error, error_len, "out of memory recording hits");
+                        goto cleanup;
+                    }
+                    rows = grown; cap = next;
+                }
+                rows[count++] = (size_t)row;
+            }
+        }
+        *rows_out = rows;
+        *count_out = count;
+        rc = 0;
+    }
+cleanup:
+    free(blob);
+    hq_btxt_terms_free(&terms);
+    holo_index_token_list_free(&q);
+    return rc;
 }
 
 static int btxt_phrase(const HoloBundle *b, const HoloBundleNativeIndex *ix,

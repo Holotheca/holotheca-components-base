@@ -369,6 +369,26 @@ static int collect_nodes(const HoloStore *store, const Query *query,
                 candidate_count = total;
             }
         }
+    } else if (access == ACCESS_TYPE_INDEX) {
+        const Cond *driver = NULL;
+        for (size_t c = 0; c < query->cond_count; c++) {
+            if (query->conds[c].is_type) {
+                driver = &query->conds[c];
+                break;
+            }
+        }
+        if (driver != NULL) {
+            candidates = (size_t *)malloc(slot_count * sizeof(size_t));
+            if (candidates == NULL) {
+                snprintf(error, error_len, "out of memory");
+                return -1;
+            }
+            candidate_count = holo_store_find_type_index(
+                store, driver->value, candidates, total);
+            if (candidate_count > total) {
+                candidate_count = total;
+            }
+        }
     }
 
     unsigned char *text_hit = NULL;
@@ -1048,6 +1068,36 @@ static int compare_group_rows(const void *left, const void *right) {
     return strcmp(((const GroupRow *)left)->key, ((const GroupRow *)right)->key);
 }
 
+static int compare_group_counts_asc(const void *left, const void *right) {
+    const SqlGroup *a = (const SqlGroup *)left;
+    const SqlGroup *b = (const SqlGroup *)right;
+    if (a->count < b->count) return -1;
+    if (a->count > b->count) return 1;
+    return strcmp(a->key != NULL ? a->key : "", b->key != NULL ? b->key : "");
+}
+
+static int compare_group_counts_desc(const void *left, const void *right) {
+    const SqlGroup *a = (const SqlGroup *)left;
+    const SqlGroup *b = (const SqlGroup *)right;
+    if (a->count > b->count) return -1;
+    if (a->count < b->count) return 1;
+    return strcmp(a->key != NULL ? a->key : "", b->key != NULL ? b->key : "");
+}
+
+static int having_keep_count(const Query *query, long long c) {
+    if (!query->has_having) return 1;
+    switch (query->having_op) {
+    case 0: return c > query->having_count;
+    case 1: return c >= query->having_count;
+    case 2: return c < query->having_count;
+    case 3: return c <= query->having_count;
+    case 4: return c == query->having_count;
+    case 6: return c >= query->having_count && c <= query->having_count2;
+    case 7: return c < query->having_count || c > query->having_count2;
+    default: return c != query->having_count;
+    }
+}
+
 static int build_groups(HoloSqlCursor *cursor, char *error, size_t error_len) {
     const Query *query = &cursor->query;
     int wildcard = query->fields[0].name[0] == '*' &&
@@ -1086,7 +1136,7 @@ static int build_groups(HoloSqlCursor *cursor, char *error, size_t error_len) {
         groups[0].key = NULL;
         groups[0].count = count;
         cursor->groups = groups;
-        cursor->group_count = 1;
+        cursor->group_count = having_keep_count(query, (long long)count) ? 1 : 0;
         return 0;
     }
     GroupRow *rows = (GroupRow *)calloc(total == 0 ? 1 : total, sizeof(GroupRow));
@@ -1159,8 +1209,30 @@ static int build_groups(HoloSqlCursor *cursor, char *error, size_t error_len) {
         i = j;
     }
     free(rows);
+    if (query->has_having) {
+        size_t kept = 0;
+        for (size_t i = 0; i < group_count; i++) {
+            long long c = (long long)groups[i].count;
+            int keep = having_keep_count(query, c);
+            if (keep) groups[kept++] = groups[i];
+            else free(groups[i].key);
+        }
+        group_count = kept;
+    }
+    if (query->has_order && query->order_field.kind == 4) {
+        qsort(groups, group_count, sizeof(SqlGroup),
+              query->order_desc ? compare_group_counts_desc : compare_group_counts_asc);
+    }
     cursor->groups = groups;
     cursor->group_count = group_count;
+    if (query->has_order && query->order_field.kind != 4 &&
+        query->order_desc && group_count > 1) {
+        for (size_t i = 0; i < group_count / 2; i++) {
+            SqlGroup tmp = groups[i];
+            groups[i] = groups[group_count - 1 - i];
+            groups[group_count - 1 - i] = tmp;
+        }
+    }
     return 0;
 
 fail:

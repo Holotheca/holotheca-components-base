@@ -4,12 +4,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 struct HoloJsonValue {
     HoloJsonType type;
     union {
         int boolean;
         long long integer;
+        double real;
         struct {
             char *text;
             size_t len;
@@ -452,35 +454,73 @@ static HoloJsonValue *parse_number(Parser *parser) {
     if (parser->cursor < parser->end && *parser->cursor == '-') {
         parser->cursor++;
     }
-    int digits = 0;
-    while (parser->cursor < parser->end && *parser->cursor >= '0' &&
-           *parser->cursor <= '9') {
-        parser->cursor++;
-        digits++;
-    }
-    if (digits == 0) {
+    if (parser->cursor >= parser->end) {
         set_error(parser, "expected number");
         return NULL;
     }
-    if (parser->cursor < parser->end &&
-        (*parser->cursor == '.' || *parser->cursor == 'e' ||
-         *parser->cursor == 'E')) {
-        set_error(parser, "floating point is not supported");
+    if (*parser->cursor == '0') {
+        parser->cursor++;
+    } else if (*parser->cursor >= '1' && *parser->cursor <= '9') {
+        while (parser->cursor < parser->end && *parser->cursor >= '0' &&
+               *parser->cursor <= '9')
+            parser->cursor++;
+    } else {
+        set_error(parser, "expected number");
         return NULL;
     }
+    int is_real = 0;
+    if (parser->cursor < parser->end && *parser->cursor == '.') {
+        is_real = 1;
+        parser->cursor++;
+        if (parser->cursor >= parser->end ||
+            *parser->cursor < '0' || *parser->cursor > '9') {
+            set_error(parser, "expected digit after decimal point");
+            return NULL;
+        }
+        while (parser->cursor < parser->end && *parser->cursor >= '0' &&
+               *parser->cursor <= '9')
+            parser->cursor++;
+    }
+    if (parser->cursor < parser->end &&
+        (*parser->cursor == 'e' || *parser->cursor == 'E')) {
+        is_real = 1;
+        parser->cursor++;
+        if (parser->cursor < parser->end &&
+            (*parser->cursor == '+' || *parser->cursor == '-'))
+            parser->cursor++;
+        if (parser->cursor >= parser->end ||
+            *parser->cursor < '0' || *parser->cursor > '9') {
+            set_error(parser, "expected exponent digits");
+            return NULL;
+        }
+        while (parser->cursor < parser->end && *parser->cursor >= '0' &&
+               *parser->cursor <= '9')
+            parser->cursor++;
+    }
     size_t length = (size_t)(parser->cursor - start);
-    char buffer[32];
+    char buffer[128];
     if (length >= sizeof(buffer)) {
         set_error(parser, "number too long");
         return NULL;
     }
     memcpy(buffer, start, length);
     buffer[length] = '\0';
-    HoloJsonValue *value = new_value(parser, HOLO_JSON_INTEGER);
+    HoloJsonValue *value = new_value(parser, is_real ? HOLO_JSON_REAL
+                                                     : HOLO_JSON_INTEGER);
     if (value == NULL) {
         return NULL;
     }
-    value->as.integer = strtoll(buffer, NULL, 10);
+    if (is_real) {
+        double real = strtod(buffer, NULL);
+        if (!isfinite(real)) {
+            free(value);
+            set_error(parser, "number is out of range");
+            return NULL;
+        }
+        value->as.real = real;
+    } else {
+        value->as.integer = strtoll(buffer, NULL, 10);
+    }
     return value;
 }
 
@@ -628,6 +668,14 @@ int holo_json_get_integer(const HoloJsonValue *value, long long *out) {
     return 1;
 }
 
+int holo_json_get_real(const HoloJsonValue *value, double *out) {
+    if (value == NULL || out == NULL || value->type != HOLO_JSON_REAL) {
+        return 0;
+    }
+    *out = value->as.real;
+    return 1;
+}
+
 int holo_json_get_bool(const HoloJsonValue *value, int *out) {
     if (value == NULL || out == NULL || value->type != HOLO_JSON_BOOL) {
         return 0;
@@ -644,6 +692,122 @@ const char *holo_json_get_string(const HoloJsonValue *value, size_t *len) {
         *len = value->as.string.len;
     }
     return value->as.string.text;
+}
+
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+} JsonOut;
+
+static int jout_reserve(JsonOut *out, size_t extra) {
+    if (extra > (size_t)-1 - out->len - 1) return 0;
+    size_t need = out->len + extra + 1;
+    if (need <= out->cap) return 1;
+    size_t cap = out->cap ? out->cap : 64;
+    while (cap < need) {
+        if (cap > ((size_t)-1) / 2) { cap = need; break; }
+        cap *= 2;
+    }
+    char *grown = (char *)realloc(out->data, cap);
+    if (grown == NULL) return 0;
+    out->data = grown;
+    out->cap = cap;
+    return 1;
+}
+
+static int jout_append(JsonOut *out, const char *text, size_t len) {
+    if (!jout_reserve(out, len)) return 0;
+    if (len) memcpy(out->data + out->len, text, len);
+    out->len += len;
+    out->data[out->len] = '\0';
+    return 1;
+}
+
+static int jout_char(JsonOut *out, char c) {
+    return jout_append(out, &c, 1);
+}
+
+static int json_escape(JsonOut *out, const char *text, size_t len) {
+    if (!jout_char(out, '"')) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)text[i];
+        const char *escaped = NULL;
+        char unicode[7];
+        switch (c) {
+        case '"': escaped = "\\\""; break;
+        case '\\': escaped = "\\\\"; break;
+        case '\b': escaped = "\\b"; break;
+        case '\f': escaped = "\\f"; break;
+        case '\n': escaped = "\\n"; break;
+        case '\r': escaped = "\\r"; break;
+        case '\t': escaped = "\\t"; break;
+        default:
+            if (c < 0x20) {
+                snprintf(unicode, sizeof(unicode), "\\u%04x", c);
+                escaped = unicode;
+            }
+            break;
+        }
+        if (escaped != NULL) {
+            if (!jout_append(out, escaped, strlen(escaped))) return 0;
+        } else if (!jout_char(out, (char)c)) {
+            return 0;
+        }
+    }
+    return jout_char(out, '"');
+}
+
+static int json_write_value(JsonOut *out, const HoloJsonValue *value) {
+    if (value == NULL) return jout_append(out, "null", 4);
+    char number[64];
+    switch (value->type) {
+    case HOLO_JSON_NULL:
+        return jout_append(out, "null", 4);
+    case HOLO_JSON_BOOL:
+        return jout_append(out, value->as.boolean ? "true" : "false",
+                           value->as.boolean ? 4 : 5);
+    case HOLO_JSON_INTEGER:
+        snprintf(number, sizeof(number), "%lld", value->as.integer);
+        return jout_append(out, number, strlen(number));
+    case HOLO_JSON_REAL:
+        if (!isfinite(value->as.real))
+            return jout_append(out, "null", 4);
+        snprintf(number, sizeof(number), "%.17g", value->as.real);
+        return jout_append(out, number, strlen(number));
+    case HOLO_JSON_STRING:
+        return json_escape(out, value->as.string.text, value->as.string.len);
+    case HOLO_JSON_ARRAY:
+        if (!jout_char(out, '[')) return 0;
+        for (size_t i = 0; i < value->as.array.len; i++) {
+            if (i > 0 && !jout_char(out, ',')) return 0;
+            if (!json_write_value(out, value->as.array.items[i])) return 0;
+        }
+        return jout_char(out, ']');
+    case HOLO_JSON_OBJECT:
+        if (!jout_char(out, '{')) return 0;
+        for (size_t i = 0; i < value->as.object.len; i++) {
+            if (i > 0 && !jout_char(out, ',')) return 0;
+            if (!json_escape(out, value->as.object.keys[i],
+                             strlen(value->as.object.keys[i])) ||
+                !jout_char(out, ':') ||
+                !json_write_value(out, value->as.object.values[i]))
+                return 0;
+        }
+        return jout_char(out, '}');
+    }
+    return 0;
+}
+
+char *holo_json_stringify(const HoloJsonValue *value, size_t *len) {
+    JsonOut out;
+    memset(&out, 0, sizeof(out));
+    if (!json_write_value(&out, value)) {
+        free(out.data);
+        return NULL;
+    }
+    if (len != NULL) *len = out.len;
+    return out.data;
 }
 
 size_t holo_json_size(const HoloJsonValue *value) {

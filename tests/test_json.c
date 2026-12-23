@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* holo-json 自测：解析、类型、转义、拒绝规则（重复键/浮点/尾随字节/深度）。 */
+/* holo-json 自测：解析、类型、转义、实数、拒绝规则（重复键/尾随字节/深度）。 */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "holo/json.h"
@@ -63,6 +64,48 @@ int main(void) {
         check("type mismatch returns 0",
               holo_json_get_integer(holo_json_get(root, "id"), &abi) == 0);
         check("get on non-object is NULL", holo_json_get(holo_json_get(root, "id"), "x") == NULL);
+    }
+    holo_json_free(document);
+
+    /* 6b) real numbers (fraction / exponent) and type separation */
+    root = parse_ok("{\"a\":1.5,\"b\":-1.25e2,\"c\":2e-1,\"d\":3,\"e\":0.0}", &document);
+    if (root != NULL) {
+        double a = 0, b = 0, c = 0, e = 0;
+        long long d = 0;
+        check("fraction is REAL", holo_json_type(holo_json_get(root, "a")) == HOLO_JSON_REAL &&
+              holo_json_get_real(holo_json_get(root, "a"), &a) && a == 1.5);
+        check("signed exponent is REAL", holo_json_get_real(holo_json_get(root, "b"), &b) &&
+              b == -125.0);
+        check("negative fraction exponent is REAL", holo_json_get_real(holo_json_get(root, "c"), &c) &&
+              c == 0.2);
+        check("integer stays INTEGER", holo_json_type(holo_json_get(root, "d")) == HOLO_JSON_INTEGER &&
+              holo_json_get_integer(holo_json_get(root, "d"), &d) && d == 3);
+        check("zero with fraction is REAL", holo_json_get_real(holo_json_get(root, "e"), &e) && e == 0.0);
+        check("real accessor rejects integer", holo_json_get_real(holo_json_get(root, "d"), &e) == 0);
+    }
+    else {
+        check("fraction is REAL", 0);
+        check("signed exponent is REAL", 0);
+        check("negative fraction exponent is REAL", 0);
+        check("integer stays INTEGER", 0);
+        check("zero with fraction is REAL", 0);
+        check("real accessor rejects integer", 0);
+    }
+    holo_json_free(document);
+
+    /* 6c) compact serialization preserves nested values and object key order */
+    const char *serialized_text = "{\"a\":[1,true,null,\"x\\n\"],\"o\":{\"k\":2}}";
+    root = parse_ok(serialized_text, &document);
+    if (root != NULL) {
+        size_t length = 0;
+        char *serialized = holo_json_stringify(root, &length);
+        check("stringify nested value matches compact JSON",
+              serialized != NULL && length == strlen(serialized_text) &&
+              memcmp(serialized, serialized_text, length) == 0);
+        free(serialized);
+    }
+    else {
+        check("stringify nested value matches compact JSON", 0);
     }
     holo_json_free(document);
 
@@ -161,7 +204,9 @@ int main(void) {
     check("rejects trailing bytes", parse_fails("{\"a\":1} x", "trailing"));
     check("rejects unterminated string", parse_fails("{\"a\":\"x}", "unterminated"));
     check("rejects duplicate key", parse_fails("{\"a\":1,\"a\":2}", "duplicate"));
-    check("rejects floats", parse_fails("{\"a\":1.5}", "floating"));
+    check("rejects float overflow", parse_fails("{\"a\":1e400}", "out of range"));
+    check("rejects trailing decimal point", parse_fails("{\"a\":1.}", "decimal point"));
+    check("rejects exponent without digits", parse_fails("{\"a\":1e}", "exponent"));
     check("rejects invalid escape", parse_fails("{\"a\":\"\\q\"}", "invalid escape"));
     check("rejects lone surrogate", parse_fails("{\"a\":\"\\uD800\"}", "surrogate"));
     check("rejects control character",

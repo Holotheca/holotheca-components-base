@@ -9,7 +9,9 @@
     "src/object_refs.c", "src/region_map.c", "src/composition.c",
     "src/volume.c", "src/history.c", "src/pool.c", "src/release.c",
     "src/index_codec.c", "src/index_reader.c", "src/index_merge.c",
-    "src/bundle.c"
+    "src/bundle.c",
+    "src/query_parse.c", "src/query_eval.c", "src/query_sources.c", "src/query_json.c", "src/query_exec.c",
+    "src/query_external_sort.c", "src/query_group_spill.c", "src/query_join_spill.c", "src/query_store.c"
   ],
   "zstd": {
     "root": "vendor/zstd",

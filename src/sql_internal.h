@@ -76,6 +76,10 @@ typedef struct Query {
     int aggregate; /* the single selected field is COUNT(...) */
     int has_group;
     Field group_field;
+    int has_having;
+    int having_op; /* 0=> 1=>= 2=< 3=<= 4== 5=!= */
+    long long having_count;
+    long long having_count2;
 } Query;
 
 /*
@@ -115,7 +119,8 @@ typedef enum {
     ACCESS_FULL_SCAN = 0,
     ACCESS_PROP_INDEX = 1,
     ACCESS_TEXT_INDEX = 2,
-    ACCESS_EDGE_INDEX = 3
+    ACCESS_EDGE_INDEX = 3,
+    ACCESS_TYPE_INDEX = 4
 } AccessPlan;
 
 AccessPlan sql_plan_access(const Query *query, const HoloStore *store);
