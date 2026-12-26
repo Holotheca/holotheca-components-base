@@ -148,6 +148,30 @@ def main():
          [{"l":"carrot","u":"CARROT","n":6},{"l":"日期","u":"日期","n":2}]),
         ("SELECT body FROM longtext WHERE id = 1", [{"body":"x"*200000}]),
         ("SELECT body FROM longtext WHERE id = 2", [{"body":"ab\x00cd"}]),
+        ("SELECT SNIPPET('甲😀康熙字典📕乙', '康熙字典', 1) AS s FROM items LIMIT 1",
+         [{"s":"…😀[康熙字典]📕…"}]),
+        ("SELECT SNIPPET(name,'APPLE',0) AS s, HIGHLIGHT(name,'apple') AS h "
+         "FROM items WHERE PHRASE(name,'APPLE') ORDER BY id",
+         [{"s":"[apple]","h":"[apple]"}, {"s":"[apple]…","h":"[apple] pie"}]),
+        ("SELECT SNIPPET('a New-York map','new york') AS s, "
+         "HIGHLIGHT('New-York + NEW york','New York') AS h FROM items LIMIT 1",
+         [{"s":"a [New-York] map","h":"[New-York] + [NEW york]"}]),
+        ("SELECT SNIPPET('人人人','人人') AS s, HIGHLIGHT('人人人','人人') AS h, "
+         "PHRASE_COUNT('人人人','人人') AS n FROM items LIMIT 1",
+         [{"s":"[人人]人","h":"[人人人]","n":2}]),
+        ("SELECT HIGHLIGHT('甲甲','甲') AS h, SNIPPET('甲乙丙','丙',1) AS s "
+         "FROM items LIMIT 1", [{"h":"[甲][甲]","s":"…乙[丙]"}]),
+        ("SELECT SNIPPET(name,'app') AS s, HIGHLIGHT(name,'app') AS h, "
+         "PHRASE_COUNT(name,'app') AS n FROM items WHERE id IN (1,4) ORDER BY id",
+         [{"s":None,"h":"apple","n":0},{"s":None,"h":"","n":0}]),
+        ("SELECT SNIPPET(NULL,'a') AS s, HIGHLIGHT('ab',NULL) AS h, "
+         "PHRASE_COUNT(NULL,'a') AS n, SNIPPET('a','a',NULL) AS r FROM items LIMIT 1",
+         [{"s":None,"h":None,"n":None,"r":None}]),
+        ("SELECT SNIPPET(body,'cd',1) AS s, HIGHLIGHT(body,'ab cd') AS h "
+         "FROM longtext WHERE id = 2", [{"s":"…\x00[cd]","h":"[ab\x00cd]"}]),
+        (f"SELECT PHRASE_COUNT('{'书'*300}','书') AS n, "
+         f"HIGHLIGHT('{'书'*300}','书') AS h FROM items LIMIT 1",
+         [{"n":300,"h":"[书]"*300}]),
         ("SELECT PRINTF('%s=%d', 'x', 5) AS a, FORMAT('%.2f', 3.14159) AS b, "
          "PRINTF('%q|%Q', 'a''b', 'a''b') AS c, "
          "PRINTF('%% %4d %x', 7, 255) AS d, PRINTF(NULL) AS e, "
@@ -259,6 +283,31 @@ def main():
         print('FAIL --abort-after zero lines', p.returncode, p.stdout[:160], p.stderr[:160]); failed += 1
     # Optional verifiable evidence envelope (default JSON remains unchanged).
     ev_checks = 0
+    for expr, reason in [("SNIPPET(name,'a',-1)", b'radius'),
+                         ("SNIPPET(name,'a',4097)", b'radius'),
+                         ("SNIPPET(name,'a',1.5)", b'radius'),
+                         ("HIGHLIGHT(name,'---')", b'no tokens'),
+                         ("PHRASE_COUNT(name,'')", b'no tokens'),
+                         ("HIGHLIGHT(id,'a')", b'TEXT'),
+                         ("SNIPPET(name)", b'arguments'),
+                         ("PHRASE_COUNT(name,'x',1)", b'arguments')]:
+        p = subprocess.run([exe, 'sql', bundle, f"SELECT {expr} FROM items LIMIT 1"],
+                           capture_output=True)
+        if p.returncode == 0 or reason not in p.stderr:
+            print('FAIL phrase display rejection', expr, p.stderr[:160]); failed += 1
+        ev_checks += 1
+    p = subprocess.run([exe, 'sql', bundle, '--lines', '--evidence',
+                        "SELECT SNIPPET(note,'abc123',1) AS s, HIGHLIGHT(note,'ABC123') AS h, "
+                        "PHRASE_COUNT(note,'abc123') AS n FROM items WHERE PHRASE(note,'abc123')"],
+                       capture_output=True)
+    try:
+        env = json.loads(p.stdout)
+        assert p.returncode == 0 and env['row'] == {'s':'…合[abc123]','h':'混合[abc123]','n':1}
+        assert env['evidence']['matched_ranges'] == [
+            {'column':'note','byte_start':6,'byte_end':12,'unit':'utf8_bytes'}]
+        ev_checks += 1
+    except Exception as exc:
+        print('FAIL phrase display evidence', repr(exc), p.stdout[:300], p.stderr[:160]); failed += 1
     p = subprocess.run([exe, 'sql', bundle, '--evidence',
                         "SELECT id, name FROM items WHERE PHRASE(name, 'apple') ORDER BY id"], capture_output=True)
     try:

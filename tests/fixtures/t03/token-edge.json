@@ -1,0 +1,111 @@
+{
+ "analysis_config": {
+  "digest": "sha256:8aa97e89dc7fe0d1f7f66894a3ee96a4caba50f7f1537fd4986ab8d3942ad587",
+  "id": "holo.tokens.v1:manual-edge",
+  "object": {
+   "casefold": "none",
+   "language": "zh-test",
+   "normalization": "none",
+   "segmentation": "edge",
+   "tokenizer": "manual-fixture",
+   "unicode_version": "16.0.0",
+   "version": 1
+  }
+ },
+ "analysis_text": "A1中\nB\u0000B超长词测试超长词测试",
+ "analysis_text_sha256": "c2ce0bdde47eaff1627669ba126a3323b9835ba9afdbe115f011441cb5b749f5",
+ "contract": "holo.tokens.v1",
+ "diagnostics": [],
+ "original_sha256": "c2ce0bdde47eaff1627669ba126a3323b9835ba9afdbe115f011441cb5b749f5",
+ "original_text": "A1中\nB\u0000B超长词测试超长词测试",
+ "segments": [
+  {
+   "analysis_byte_end": 5,
+   "analysis_byte_start": 0,
+   "original_byte_end": 5,
+   "original_byte_start": 0,
+   "segment": 0,
+   "tokens": [
+    {
+     "analysis_byte_end": 2,
+     "analysis_byte_start": 0,
+     "category": "mixed",
+     "mapping": "exact",
+     "original_byte_end": 2,
+     "original_byte_start": 0,
+     "position": 0,
+     "segment": 0
+    },
+    {
+     "analysis_byte_end": 5,
+     "analysis_byte_start": 2,
+     "category": "word",
+     "mapping": "exact",
+     "original_byte_end": 5,
+     "original_byte_start": 2,
+     "position": 1,
+     "segment": 0
+    }
+   ]
+  },
+  {
+   "analysis_byte_end": 39,
+   "analysis_byte_start": 5,
+   "original_byte_end": 39,
+   "original_byte_start": 5,
+   "segment": 1,
+   "tokens": [
+    {
+     "analysis_byte_end": 6,
+     "analysis_byte_start": 5,
+     "category": "whitespace",
+     "mapping": "exact",
+     "original_byte_end": 6,
+     "original_byte_start": 5,
+     "position": 0,
+     "segment": 1
+    },
+    {
+     "analysis_byte_end": 7,
+     "analysis_byte_start": 6,
+     "category": "word",
+     "mapping": "exact",
+     "original_byte_end": 7,
+     "original_byte_start": 6,
+     "position": 1,
+     "segment": 1
+    },
+    {
+     "analysis_byte_end": 8,
+     "analysis_byte_start": 7,
+     "category": "other",
+     "mapping": "exact",
+     "original_byte_end": 8,
+     "original_byte_start": 7,
+     "position": 2,
+     "segment": 1
+    },
+    {
+     "analysis_byte_end": 9,
+     "analysis_byte_start": 8,
+     "category": "word",
+     "mapping": "exact",
+     "original_byte_end": 9,
+     "original_byte_start": 8,
+     "position": 3,
+     "segment": 1
+    },
+    {
+     "analysis_byte_end": 39,
+     "analysis_byte_start": 9,
+     "category": "word",
+     "mapping": "exact",
+     "original_byte_end": 39,
+     "original_byte_start": 9,
+     "position": 4,
+     "segment": 1
+    }
+   ]
+  }
+ ]
+}

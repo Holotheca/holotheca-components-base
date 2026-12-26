@@ -204,6 +204,10 @@ int holo_query_catalog_add_virtual(HoloQueryCatalog *catalog, const char *alias,
 HoloQueryCursor *holo_query_open(HoloQueryCatalog *catalog, const char *sql,
                                  char *error, size_t error_len);
 #define HOLO_QUERY_OPEN_EVIDENCE 1u
+/* T01 extension: same single-table evidence path, emitted as a v2 result
+ * envelope (source id, analysis digest, score, hit total/truncation).  The
+ * legacy v1 flag is unchanged and never emits v2 fields. */
+#define HOLO_QUERY_OPEN_EVIDENCE_V2 2u
 typedef struct HoloQueryOptions {
     unsigned flags;              /* HOLO_QUERY_OPEN_* */
     size_t memory_limit_bytes;   /* 0 = default 64 MiB sort buffer */
@@ -215,12 +219,34 @@ typedef struct HoloQueryOptions {
      * spills under the shared budget).  Aggregate-internal DISTINCT sets and
      * other JOIN shapes remain in-memory only. */
     size_t hash_memory_limit_bytes;
+    /* T02 analysis profile: 0 = original/htxt1 (default), 1 = nfc, 2 = compat.
+     * Zero-initialised options keep the legacy behaviour. */
+    int text_profile;
+    /* T04: path to a local holo.tradsimpl.v1 TSV dictionary; NULL = disabled.
+     * Missing/unreadable resource is a capability error, never silent off. */
+    const char *tradsimpl_dict;
 } HoloQueryOptions;
+/* Versioned extension; the legacy HoloQueryOptions layout/ABI above is
+ * unchanged (48 bytes on Windows x64).  New callers allocate this structure,
+ * set struct_size to sizeof(HoloQueryOptionsV2), and call the _v2 entry.
+ * Legacy callers keep using holo_query_open_options with 48-byte options. */
+typedef struct HoloQueryOptionsV2 {
+    HoloQueryOptions base;
+    size_t struct_size;
+    /* T05 scan-row budget for candidate/result evaluation (zero = unlimited).
+     * Counts every source row read by the row-producing pass, including rows
+     * later rejected by WHERE, and stops before exceeding the budget. */
+    size_t max_scan_rows;
+} HoloQueryOptionsV2;
 /* Extended open with an explicit sort-memory budget and optional spill dir. */
 HoloQueryCursor *holo_query_open_options(HoloQueryCatalog *catalog,
                                          const char *sql,
                                          const HoloQueryOptions *options,
                                          char *error, size_t error_len);
+HoloQueryCursor *holo_query_open_options_v2(HoloQueryCatalog *catalog,
+                                            const char *sql,
+                                            const HoloQueryOptionsV2 *options,
+                                            char *error, size_t error_len);
 /* Extended open: HOLO_QUERY_OPEN_EVIDENCE makes each JSON row an envelope
  * {"row":...,"evidence":...} for verifiable single-table bundle scans. */
 HoloQueryCursor *holo_query_open_ex(HoloQueryCatalog *catalog, const char *sql,
@@ -231,6 +257,10 @@ int holo_query_next(HoloQueryCursor *cursor, char *out, size_t out_cap,
 void holo_query_close(HoloQueryCursor *cursor);
 /* 1 when the opened statement is an EXPLAIN plan document, 0 otherwise. */
 int holo_query_is_explain(const HoloQueryCursor *cursor);
+/* T05 observability: rows read by the row-producing pass, and whether its
+ * explicit max_scan_rows budget stopped the scan before natural end. */
+size_t holo_query_rows_scanned(const HoloQueryCursor *cursor);
+int holo_query_scan_budget_hit(const HoloQueryCursor *cursor);
 /* Fills up to `max_rows` typed rows (max_rows 0 means 256).  Returns 1 when
  * rows were produced, 0 at end of result, -1 on error. */
 int holo_query_next_batch(HoloQueryCursor *cursor, HoloQueryBatch *batch,

@@ -29,7 +29,7 @@ typedef enum {
 } HoloJsonType;
 
 #define HOLO_JSON_MAX_DEPTH 32
-#define HOLO_JSON_MAX_NODES 10000
+#define HOLO_JSON_MAX_NODES 1048576
 #define HOLO_JSON_MAX_STRING 1048576
 
 typedef struct HoloJsonValue HoloJsonValue;

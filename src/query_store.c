@@ -5,6 +5,7 @@
 #include "query_internal.h"
 #include "holo/store.h"
 #include "holo/sha256.h"
+#include "holo/io.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -64,7 +65,7 @@ static int qstore_edges_digest(const char *dir, char out[65]) {
     char *path = (char *)malloc(len);
     if (path == NULL) return -1;
     snprintf(path, len, "%s%sedges.jsonl", dir, sep);
-    FILE *file = fopen(path, "rb");
+    FILE *file = holo_fopen(path, "rb");
     if (file == NULL) {
         int missing = errno == ENOENT;
         free(path);

@@ -1,0 +1,19 @@
+{
+  "unicode_version": "16.0.0",
+  "python": "3.14.8",
+  "counts": {
+    "nfd_entries": 13253,
+    "nfd_pool": 36567,
+    "nfkd_entries": 17085,
+    "nfkd_pool": 42309,
+    "casefold_entries": 1557,
+    "casefold_pool": 1677,
+    "ccc": 934,
+    "word_ranges": 819,
+    "mark_ranges": 321,
+    "cjk_ranges": 40,
+    "composition_pairs": 1360
+  },
+  "table_sha256": "14d3ba59c80e942a9d1999c0350a314dce773b73df8eb95899ce3441478188fe",
+  "generator_sha256": "a5a3fb861a267e6b850107c266b513ee30b356dd388e290353c53202b25c8405"
+}

@@ -6,6 +6,7 @@
 #include "holo/sha256.h"
 #include "holo/zip.h"
 #include "holo/index.h"
+#include "holo/io.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -328,7 +329,7 @@ int holo_bundle_open(const char *path, HoloBundle **out, char *error,
                      size_t error_len) {
     if (out != NULL) *out = NULL;
     if (path == NULL || out == NULL) return fail(error, error_len, "invalid bundle arguments");
-    FILE *file = fopen(path, "rb");
+    FILE *file = holo_fopen(path, "rb");
     if (file == NULL) {
         snprintf(error, error_len, "cannot open bundle %s", path);
         return -1;
@@ -2020,7 +2021,7 @@ int holo_bundle_main(int argc, const char *const *argv) {
             if (holo_bundle_attachment_read(b, found, &buf, &len, error, sizeof(error)) != 0)
                 fprintf(stderr, "bundle: %s\n", error);
             else {
-                FILE *o = fopen(argv[5], "wb");
+                FILE *o = holo_fopen(argv[5], "wb");
                 if (o == NULL || fwrite(buf, 1, len, o) != len || fclose(o) != 0) {
                     if (o != NULL) fclose(o);
                     fprintf(stderr, "bundle: cannot write %s\n", argv[5]);

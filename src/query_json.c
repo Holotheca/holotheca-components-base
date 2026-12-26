@@ -5,6 +5,7 @@
 #include "query_internal.h"
 #include "holo/json.h"
 #include "holo/sha256.h"
+#include "holo/io.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -90,7 +91,7 @@ static void json_release_row(HqTable *table, HqRowBuf *row) {
 
 static int read_all(const char *path, char **out, size_t *out_len,
                     char *error, size_t error_len) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = holo_fopen(path, "rb");
     if (f == NULL) { snprintf(error, error_len, "cannot open JSON source"); return -1; }
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); snprintf(error, error_len, "cannot seek JSON source"); return -1; }
     long sz = ftell(f);

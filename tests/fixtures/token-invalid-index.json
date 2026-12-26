@@ -1,0 +1,32 @@
+{
+ "fixtures": [
+  {
+   "file": "token-invalid-overlap.json",
+   "reason": "tokens overlap; no contiguous tiling"
+  },
+  {
+   "file": "token-invalid-gap.json",
+   "reason": "byte gap [9,12) omitted"
+  },
+  {
+   "file": "token-invalid-split-utf8.json",
+   "reason": "offset 2 splits code point 南 [0,3)"
+  },
+  {
+   "file": "token-invalid-segment.json",
+   "reason": "token segment 1 inside segment 0"
+  },
+  {
+   "file": "token-invalid-position.json",
+   "reason": "position not dense (0,2)"
+  },
+  {
+   "file": "token-invalid-config.json",
+   "reason": "config digest mismatch"
+  },
+  {
+   "file": "token-invalid-backwards.json",
+   "reason": "token range is backwards"
+  }
+ ]
+}

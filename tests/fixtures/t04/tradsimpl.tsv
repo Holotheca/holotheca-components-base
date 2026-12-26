@@ -1,0 +1,18 @@
+# holo.tradsimpl.v1 sample dictionary (T04 fixture; NOT a full regional conversion table)
+# source<TAB>target<TAB>direction<TAB>region<TAB>rule_id
+圖書館	图书馆	t2s	*	P001
+中國	中国	t2s	*	P002
+頭髮	头发	t2s	*	P003
+發展	发展	t2s	*	P004
+皇后	皇后	t2s	*	P005
+後來	后来	t2s	*	P006
+乾隆	乾隆	t2s	*	P007
+乾燥	干燥	t2s	*	P008
+圖	图	t2s	*	C001
+書	书	t2s	*	C002
+館	馆	t2s	*	C003
+國	国	t2s	*	C004
+頭	头	t2s	*	C005
+髮	发	t2s	*	C006
+發	发	t2s	*	C007
+後	后	t2s	*	C008

@@ -1,0 +1,27 @@
+# holo.pinyin.v1 sample pronunciation table (T08 fixture; not an approved full table)
+# text<TAB>syllables with tone numbers (space-separated)<TAB>rule_id
+重庆	chong2 qing4	PHRASE-CQ
+重要	zhong4 yao4	PHRASE-ZY
+银行	yin2 hang2	PHRASE-YH
+行走	xing2 zou3	PHRASE-XZ
+音乐	yin1 yue4	PHRASE-YY
+快乐	kuai4 le4	PHRASE-KL
+西安	xi1 an1	PHRASE-XA
+先	xian1	CHAR-XIAN
+女	nv3	CHAR-NV
+努	nu3	CHAR-NU
+的	de5	CHAR-DE
+重	chong2	CHAR-CHONG2
+重	zhong4	CHAR-ZHONG4
+要	yao4	CHAR-YAO4
+庆	qing4	CHAR-QING4
+银	yin2	CHAR-YIN2
+行	hang2	CHAR-HANG2
+行	xing2	CHAR-XING2
+走	zou3	CHAR-ZOU3
+音	yin1	CHAR-YIN1
+乐	yue4	CHAR-YUE4
+乐	le4	CHAR-LE4
+快	kuai4	CHAR-KUAI4
+安	an1	CHAR-AN1
+西	xi1	CHAR-XI1

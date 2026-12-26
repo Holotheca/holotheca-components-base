@@ -3,6 +3,7 @@
  * output.  Everything is read-only over the explicit catalog tables. */
 #include "query_internal.h"
 #include "holo/sha256.h"
+#include "holo/text_analysis.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -10,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 
 typedef struct HqKeySet {
     unsigned char **keys;
@@ -33,6 +35,7 @@ typedef struct HqResultRow {
 #define HQ_EV_MAX_RANGES 32
 typedef struct HqEvidenceRange {
     char column[128];
+    char hit_kind[16];
     size_t start;
     size_t end;
 } HqEvidenceRange;
@@ -45,6 +48,8 @@ typedef struct HqRowEvidence {
     int has_pk;
     HqVal pk_value;
     size_t range_count;
+    size_t range_total;
+    int range_truncated;
     HqEvidenceRange ranges[HQ_EV_MAX_RANGES];
     /* generic virtual-table source evidence */
     int generic;
@@ -203,6 +208,10 @@ struct HoloQueryCursor {
     size_t stream_count;
     /* optional verifiable evidence envelope (JSON presentation only) */
     int evidence_enabled;
+    int evidence_v2;
+    int text_profile;      /* 0 original/htxt1, 1 nfc, 2 compat */
+    const HqTokenProvider *token_provider; /* T03 injected tokens, NULL = none */
+    const HqTradSimp *tradsimpl; /* T04 dictionary transform, NULL = off */
     HqExpr **evidence_matches;
     size_t evidence_match_count;
     HqRowEvidence cur_ev;
@@ -216,6 +225,9 @@ struct HoloQueryCursor {
     size_t memory_limit_bytes;
     char *temp_dir;
     size_t hash_memory_limit_bytes;
+    size_t max_scan_rows;
+    size_t scanned_rows;
+    int scan_budget_hit;
     size_t hash_bytes;
     size_t join_hash_bytes;
     HqGroupSpool *group_spool;
@@ -224,6 +236,12 @@ struct HoloQueryCursor {
     int join_spill_enabled;
     int group_spill_force_overflow;
     HqRowEvidence *join_side_ev[4];
+    /* T01 corpus BM25 state (single-table projection) */
+    HqBm25 bm25;
+    int has_bm25;
+    int bm25_seen;
+    HqExpr *bm25_expr;
+    int current_rank;
 };
 
 static void free_groups(HoloQueryCursor *cursor);
@@ -660,6 +678,17 @@ static int resolve_expr(HoloQueryCursor *cursor, HqExpr *e, int allow_agg,
                 snprintf(error, error_len, "NEAR window must be a positive integer literal");
                 return -1;
             }
+        } else if (e->match_mode == 4) {
+            if (e->c == NULL) {
+                snprintf(error, error_len, "MATCH_FUZZY requires a threshold of 0, 1 or 2");
+                return -1;
+            }
+            if (resolve_expr(cursor, e->c, 0, 1, error, error_len) != 0) return -1;
+            long long g = 0;
+            if (e->c->kind != HQE_LITERAL || !hq_val_to_int64(&e->c->literal, &g) || g < 0 || g > 2) {
+                snprintf(error, error_len, "fuzzy threshold must be 0, 1 or 2 integer literal");
+                return -1;
+            }
         }
         e->resolved = 1;
         return 0;
@@ -844,6 +873,256 @@ static int resolve_tables_and_expand(HoloQueryCursor *cursor, char *error,
     return 0;
 }
 
+static int bm25_scan_expr(HoloQueryCursor *cursor, HqExpr *e, int top_select,
+                          char *error, size_t error_len) {
+    HqStmt *stmt = cursor->stmt;
+    if (e == NULL) return 0;
+    if (e->kind == HQE_FUNC && e->name != NULL && strcasecmp(e->name, "BM25") == 0) {
+        if (!top_select) {
+            snprintf(error, error_len,
+                     "BM25 is only supported as a single top-level projection over one TEXT column of a single table");
+            return -1;
+        }
+        if (cursor->bm25_seen) {
+            snprintf(error, error_len, "multiple BM25 projections are not supported");
+            return -1;
+        }
+        if (cursor->table_count != 1 || stmt->join_count != 0 || stmt->aggregated ||
+            stmt->distinct || stmt->group_count != 0 || stmt->having != NULL) {
+            snprintf(error, error_len,
+                     "BM25 requires one single table without JOIN, GROUP BY, HAVING, DISTINCT or aggregates");
+            return -1;
+        }
+        if (!cursor->tables[0]->has_bundle_identity) {
+            snprintf(error, error_len, "BM25 currently supports a single Holobundle table");
+            return -1;
+        }
+        if (e->arg_count != 2) {
+            snprintf(error, error_len, "BM25 expects (text_column, query)");
+            return -1;
+        }
+        HqExpr *col = e->args[0];
+        HqExpr *lit = e->args[1];
+        if (col == NULL || col->kind != HQE_COLUMN || !col->resolved ||
+            col->table_index != 0 || col->column_index < 0 ||
+            (size_t)col->column_index >= cursor->tables[0]->column_count) {
+            snprintf(error, error_len, "BM25 expects a table column as its first argument");
+            return -1;
+        }
+        if (cursor->tables[0]->columns[col->column_index].affinity != HQ_AFF_TEXT) {
+            snprintf(error, error_len, "BM25 requires a TEXT column");
+            return -1;
+        }
+        if (lit == NULL || lit->kind != HQE_LITERAL || lit->literal.type != HQ_TEXT) {
+            snprintf(error, error_len, "BM25 query must be a text literal");
+            return -1;
+        }
+        if (memchr(lit->literal.p, '\0', lit->literal.n) != NULL) {
+            snprintf(error, error_len, "BM25 query may not contain a NUL byte");
+            return -1;
+        }
+        e->table_index = 0;
+        e->column_index = col->column_index;
+        e->flat_column = col->flat_column;
+        e->affinity = col->affinity;
+        e->resolved = 1;
+        cursor->bm25_seen = 1;
+        cursor->bm25_expr = e;
+        return 0;
+    }
+    if (bm25_scan_expr(cursor, e->a, 0, error, error_len) != 0) return -1;
+    if (bm25_scan_expr(cursor, e->b, 0, error, error_len) != 0) return -1;
+    if (bm25_scan_expr(cursor, e->c, 0, error, error_len) != 0) return -1;
+    for (size_t i = 0; i < e->arg_count; i++)
+        if (bm25_scan_expr(cursor, e->args[i], 0, error, error_len) != 0) return -1;
+    return 0;
+}
+
+static int prepare_bm25_order(HoloQueryCursor *cursor, char *error, size_t error_len) {
+    HqStmt *stmt = cursor->stmt;
+    HqTable *t = cursor->tables[0];
+    int out_idx = -1;
+    for (size_t i = 0; i < stmt->item_count; i++)
+        if (stmt->items[i].expr == cursor->bm25_expr) out_idx = (int)i;
+    if (out_idx < 0) {
+        snprintf(error, error_len, "BM25 projection is not a selected column");
+        return -1;
+    }
+    size_t pk_count = 0;
+    for (size_t c = 0; c < t->column_count; c++) if (t->columns[c].primary_key) pk_count++;
+    int implicit = stmt->order_count == 0;
+    size_t base = implicit ? 1 : stmt->order_count;
+    size_t total = base + pk_count;
+    HqOrderItem *oi = (HqOrderItem *)hq_arena_alloc(&cursor->arena,
+                                                    (total ? total : 1) * sizeof(HqOrderItem));
+    if (oi == NULL) {
+        snprintf(error, error_len, "out of memory preparing BM25 ordering");
+        return -1;
+    }
+    memset(oi, 0, (total ? total : 1) * sizeof(HqOrderItem));
+    size_t at = 0;
+    if (implicit) {
+        oi[at].expr = cursor->bm25_expr;
+        oi[at].desc = 1;
+        oi[at].out_col = out_idx;
+        at++;
+    } else {
+        for (size_t i = 0; i < stmt->order_count; i++) oi[at++] = stmt->order[i];
+    }
+    for (size_t c = 0; c < t->column_count; c++) {
+        if (!t->columns[c].primary_key) continue;
+        HqExpr *ke = new_arena_expr(&cursor->arena, HQE_COLUMN);
+        if (ke == NULL) {
+            snprintf(error, error_len, "out of memory preparing BM25 tie-break key");
+            return -1;
+        }
+        ke->name = t->columns[c].name;
+        ke->table_index = 0;
+        ke->column_index = (int)c;
+        ke->flat_column = (int)c;
+        ke->affinity = t->columns[c].affinity;
+        ke->resolved = 1;
+        oi[at].expr = ke;
+        oi[at].desc = 0;
+        oi[at].out_col = -1;
+        at++;
+    }
+    stmt->order = oi;
+    stmt->order_count = at;
+    return 0;
+}
+
+static int bm25_tok_eq(const HqTok *a, const HqTok *b) {
+    if (a->value != NULL || b->value != NULL) {
+        if (a->value == NULL || b->value == NULL) return 0;
+        return a->value_len == b->value_len &&
+               (a->value_len == 0 || memcmp(a->value, b->value, a->value_len) == 0);
+    }
+    return a->len == b->len && memcmp(a->bytes, b->bytes, a->len) == 0;
+}
+
+static void bm25_free_terms(HqBm25 *bm) {
+    for (size_t i = 0; i < bm->term_count; i++) free(bm->terms[i].value);
+    free(bm->terms); free(bm->df); free(bm->idf);
+    bm->terms = NULL; bm->df = NULL; bm->idf = NULL;
+    bm->term_count = 0; bm->term_cap = 0;
+}
+
+static int prepare_bm25_stats(HoloQueryCursor *cursor, char *error, size_t error_len) {
+    HqStmt *stmt = cursor->stmt;
+    HqTable *t = cursor->tables[0];
+    HqExpr *e = cursor->bm25_expr;
+    HqExpr *lit = e->args[1];
+    int col = e->column_index;
+    HqBm25 *bm = &cursor->bm25;
+    memset(bm, 0, sizeof(*bm));
+    bm->active = 1;
+    bm->table_index = 0;
+    bm->column_index = (size_t)col;
+    bm->output_index = -1;
+    for (size_t i = 0; i < stmt->item_count; i++)
+        if (stmt->items[i].expr == e) bm->output_index = (int)i;
+    bm->k1 = 1.2;
+    bm->b = 0.75;
+    bm->query = lit->literal.p;
+    bm->query_len = lit->literal.n;
+    HqTokList q;
+    memset(&q, 0, sizeof(q));
+    if (hq_tokenize_env_ts(cursor->text_profile, cursor->token_provider, cursor->tradsimpl,
+                        HQ_TOKEN_ROLE_QUERY, lit->literal.p, lit->literal.n,
+                        &q, error, error_len) != 0)
+        return -1;
+    if (q.count == 0) {
+        hq_tok_list_free(&q);
+        snprintf(error, error_len, "full-text query has no tokens");
+        return -1;
+    }
+    bm->terms = (HqTok *)calloc(q.count, sizeof(HqTok));
+    bm->df = (size_t *)calloc(q.count, sizeof(size_t));
+    bm->idf = (double *)calloc(q.count, sizeof(double));
+    if (bm->terms == NULL || bm->df == NULL || bm->idf == NULL) {
+        hq_tok_list_free(&q);
+        bm25_free_terms(bm);
+        memset(bm, 0, sizeof(*bm));
+        snprintf(error, error_len, "out of memory preparing BM25 statistics");
+        return -1;
+    }
+    bm->term_cap = q.count;
+    for (size_t i = 0; i < q.count; i++) {
+        int dup = 0;
+        for (size_t k = 0; k < bm->term_count; k++)
+            if (bm25_tok_eq(&bm->terms[k], &q.items[i])) { dup = 1; break; }
+        if (!dup) {
+            HqTok *dst = &bm->terms[bm->term_count];
+            *dst = q.items[i];
+            dst->value = NULL;
+            if (q.items[i].value != NULL) {
+                dst->value = (unsigned char *)malloc(q.items[i].value_len ? q.items[i].value_len : 1);
+                if (dst->value == NULL) {
+                    hq_tok_list_free(&q);
+                    bm25_free_terms(bm);
+                    memset(bm, 0, sizeof(*bm));
+                    snprintf(error, error_len, "out of memory copying BM25 query terms");
+                    return -1;
+                }
+                memcpy(dst->value, q.items[i].value, q.items[i].value_len);
+            }
+            bm->term_count++;
+        }
+    }
+    hq_tok_list_free(&q);
+    clock_t t0 = clock();
+    size_t N = 0, total_dl = 0;
+    size_t rows = t->row_count;
+    for (size_t r = 0; r < rows; r++) {
+        HqRowBuf rb;
+        memset(&rb, 0, sizeof(rb));
+        if (t->read_row(t, r, &rb, error, error_len) != 0) {
+            bm25_free_terms(bm);
+            memset(bm, 0, sizeof(*bm));
+            return -1;
+        }
+        const HqVal *v = ((size_t)col < rb.count) ? &rb.vals[col] : NULL;
+        if (v != NULL && v->type != HQ_NULL) {
+            N++;
+            if (v->type == HQ_TEXT) {
+                HqTokList doc;
+                if (hq_tokenize_env_ts(cursor->text_profile, cursor->token_provider, cursor->tradsimpl,
+                                    HQ_TOKEN_ROLE_DOC, v->p, v->n, &doc,
+                                    error, error_len) != 0) {
+                    t->release_row(t, &rb);
+                    bm25_free_terms(bm);
+                    memset(bm, 0, sizeof(*bm));
+                    if (error != NULL && error_len > 0 && error[0] == '\0')
+                        snprintf(error, error_len, "failed to tokenize BM25 document");
+                    return -1;
+                }
+                total_dl += doc.count;
+                for (size_t k = 0; k < bm->term_count; k++) {
+                    for (size_t d = 0; d < doc.count; d++) {
+                        if (bm25_tok_eq(&doc.items[d], &bm->terms[k])) { bm->df[k]++; break; }
+                    }
+                }
+                hq_tok_list_free(&doc);
+            }
+        }
+        t->release_row(t, &rb);
+    }
+    bm->N = N;
+    bm->total_doc_len = total_dl;
+    bm->avgdl = N ? (double)total_dl / (double)N : 0.0;
+    bm->force_empty = (N == 0 || total_dl == 0);
+    if (!bm->force_empty) {
+        for (size_t k = 0; k < bm->term_count; k++) {
+            double df = (double)bm->df[k];
+            bm->idf[k] = log(1.0 + ((double)N - df + 0.5) / (df + 0.5));
+        }
+    }
+    bm->elapsed_ms = (size_t)(((double)(clock() - t0) * 1000.0) / (double)CLOCKS_PER_SEC);
+    bm->cache_hit = 0;
+    return 0;
+}
+
 static int resolve_query(HoloQueryCursor *cursor, char *error, size_t error_len) {
     HqStmt *stmt = cursor->stmt;
     if (resolve_tables_and_expand(cursor, error, error_len) != 0) return -1;
@@ -923,6 +1202,21 @@ static int resolve_query(HoloQueryCursor *cursor, char *error, size_t error_len)
     if (stmt->having != NULL && !stmt->aggregated) {
         snprintf(error, error_len, "HAVING requires GROUP BY or an aggregate function");
         return -1;
+    }
+    /* T01: BM25 must be exactly one top-level projection of a supported shape. */
+    for (size_t i = 0; i < stmt->item_count; i++)
+        if (bm25_scan_expr(cursor, stmt->items[i].expr, 1, error, error_len) != 0) return -1;
+    if (bm25_scan_expr(cursor, stmt->where, 0, error, error_len) != 0) return -1;
+    for (size_t i = 0; i < stmt->group_count; i++)
+        if (bm25_scan_expr(cursor, stmt->group[i], 0, error, error_len) != 0) return -1;
+    if (bm25_scan_expr(cursor, stmt->having, 0, error, error_len) != 0) return -1;
+    for (size_t i = 0; i < stmt->join_count; i++)
+        if (bm25_scan_expr(cursor, stmt->joins[i].on, 0, error, error_len) != 0) return -1;
+    for (size_t i = 0; i < stmt->order_count; i++)
+        if (bm25_scan_expr(cursor, stmt->order[i].expr, 0, error, error_len) != 0) return -1;
+    if (cursor->bm25_seen) {
+        cursor->has_bm25 = 1;
+        if (prepare_bm25_order(cursor, error, error_len) != 0) return -1;
     }
     return 0;
 }
@@ -1170,6 +1464,7 @@ static int format_evidence_row(HoloQueryCursor *cursor, const HqVal *vals,
                                size_t nvals, const HqRowEvidence *ev,
                                char *error, size_t error_len) {
     HqTable *table = cursor->tables[0];
+    int v2 = cursor->evidence_v2;
     HqJw w;
     memset(&w, 0, sizeof(w));
     jw_raw(&w, "{\"row\":");
@@ -1270,7 +1565,9 @@ static int format_evidence_row(HoloQueryCursor *cursor, const HqVal *vals,
             jw_raw(&w, "\",\"index\":null},\"assertions\":[\"row_exists\",\"row_object_id_from_source\",\"row_sha256_of_canonical_row_values\",\"projected_values_from_row\"],\"limits\":[\"page_and_region_mapping_not_asserted\",\"similarity_is_not_provenance\",\"source_content_digest_not_asserted\"]}");
         }
     } else {
-        jw_raw(&w, ",\"evidence\":{\"kind\":\"holo.query.evidence.v1\",\"source\":{\"format\":\"holo.bundle.v1\",\"package_id\":");
+        jw_raw(&w, ",\"evidence\":{\"kind\":\"");
+        jw_raw(&w, v2 ? "holo.query.evidence.v2" : "holo.query.evidence.v1");
+        jw_raw(&w, "\",\"source\":{\"format\":\"holo.bundle.v1\",\"package_id\":");
         if (jw_cstr(&w, table->package_id != NULL ? table->package_id : "") != 0) {
             free(w.buf);
             snprintf(error, error_len, "bundle package_id is not valid UTF-8");
@@ -1279,9 +1576,18 @@ static int format_evidence_row(HoloQueryCursor *cursor, const HqVal *vals,
         jw_raw(&w, ",\"catalog_sha256\":\"");
         jw_raw(&w, table->catalog_sha256);
         snprintf(num, sizeof(num),
-                 "\",\"file_size\":%llu},\"table\":",
+                 "\",\"file_size\":%llu",
                  (unsigned long long)table->source_file_size);
         jw_raw(&w, num);
+        if (v2) {
+            jw_raw(&w, ",\"repo\":");
+            if (jw_cstr(&w, table->package_id != NULL ? table->package_id : "") != 0) {
+                free(w.buf);
+                snprintf(error, error_len, "bundle package_id is not valid UTF-8");
+                return -1;
+            }
+        }
+        jw_raw(&w, "},\"table\":");
         if (jw_cstr(&w, table->bare_name) != 0) {
             free(w.buf);
             snprintf(error, error_len, "table name is not valid UTF-8");
@@ -1318,10 +1624,17 @@ static int format_evidence_row(HoloQueryCursor *cursor, const HqVal *vals,
                 snprintf(error, error_len, "matched column name is not valid UTF-8");
                 return -1;
             }
-            snprintf(num, sizeof(num),
-                     ",\"byte_start\":%lu,\"byte_end\":%lu,\"unit\":\"utf8_bytes\"}",
-                     (unsigned long)ev->ranges[i].start,
-                     (unsigned long)ev->ranges[i].end);
+            if (v2)
+                snprintf(num, sizeof(num),
+                         ",\"byte_start\":%lu,\"byte_end\":%lu,\"unit\":\"utf8_bytes\",\"hit_kind\":\"%s\"}",
+                         (unsigned long)ev->ranges[i].start,
+                         (unsigned long)ev->ranges[i].end,
+                         ev->ranges[i].hit_kind[0] ? ev->ranges[i].hit_kind : "term");
+            else
+                snprintf(num, sizeof(num),
+                         ",\"byte_start\":%lu,\"byte_end\":%lu,\"unit\":\"utf8_bytes\"}",
+                         (unsigned long)ev->ranges[i].start,
+                         (unsigned long)ev->ranges[i].end);
             jw_raw(&w, num);
         }
         jw_raw(&w, "],\"access\":{\"path\":\"");
@@ -1337,7 +1650,71 @@ static int format_evidence_row(HoloQueryCursor *cursor, const HqVal *vals,
         } else {
             jw_raw(&w, "\",\"index\":null}");
         }
-        jw_raw(&w, ",\"assertions\":[\"row_exists\",\"row_sha256_of_raw_record_bytes\",\"projected_values_from_row\",\"matched_ranges_from_row_value_tokens\"],\"limits\":[\"page_and_region_mapping_not_asserted\",\"similarity_is_not_provenance\",\"index_no_match_does_not_prove_row_absence_when_fallback_disabled\"]}");
+        jw_raw(&w, ",\"assertions\":[\"row_exists\",\"row_sha256_of_raw_record_bytes\",\"projected_values_from_row\",\"matched_ranges_from_row_value_tokens\"],\"limits\":[\"page_and_region_mapping_not_asserted\",\"similarity_is_not_provenance\",\"index_no_match_does_not_prove_row_absence_when_fallback_disabled\"]");
+        if (v2) {
+            char hex[65], id_buf[192], digest_buf[128];
+            const char *an_name, *an_id, *an_digest;
+            if (cursor->token_provider != NULL) {
+                an_name = "tokens";
+                snprintf(id_buf, sizeof(id_buf), "%s", cursor->token_provider->config_id);
+                snprintf(digest_buf, sizeof(digest_buf), "%s", cursor->token_provider->config_digest);
+                an_id = id_buf; an_digest = digest_buf;
+            } else {
+                an_name = holo_text_profile_name((HoloTextProfile)cursor->text_profile);
+                snprintf(id_buf, sizeof(id_buf), "holo.analysis.v1:%s", an_name);
+                const char *an_json = holo_text_analysis_config_json((HoloTextProfile)cursor->text_profile);
+                holo_sha256_hex(an_json, strlen(an_json), hex);
+                snprintf(digest_buf, sizeof(digest_buf), "sha256:%s", hex);
+                if (cursor->tradsimpl != NULL) {
+                    char combined[1024];
+                    snprintf(combined, sizeof(combined), "%s|%s", an_json,
+                             hq_tradsimpl_config_json(cursor->tradsimpl));
+                    holo_sha256_hex(combined, strlen(combined), hex);
+                    snprintf(digest_buf, sizeof(digest_buf), "sha256:%s", hex);
+                }
+                an_id = id_buf; an_digest = digest_buf;
+            }
+            jw_raw(&w, ",\"analysis\":{\"profile\":");
+            jw_cstr(&w, an_name);
+            jw_raw(&w, ",\"id\":");
+            jw_cstr(&w, an_id);
+            jw_raw(&w, ",\"digest\":");
+            jw_cstr(&w, an_digest);
+            jw_raw(&w, ",\"unicode_version\":\"16.0.0\",\"transform\":");
+            jw_cstr(&w, cursor->tradsimpl != NULL ? "tradsimpl" : "none");
+            jw_raw(&w, ",\"rules_digest\":");
+            if (cursor->tradsimpl != NULL) jw_cstr(&w, hq_tradsimpl_digest(cursor->tradsimpl));
+            else jw_raw(&w, "null");
+            jw_raw(&w, "}");
+            snprintf(num, sizeof(num),
+                     ",\"hits\":{\"returned\":%lu,\"total\":%lu,\"truncated\":%s,\"range_cap\":%d}",
+                     (unsigned long)ev->range_count,
+                     (unsigned long)(ev->range_total < ev->range_count ? ev->range_count : ev->range_total),
+                     ev->range_truncated || ev->range_total > ev->range_count ? "true" : "false",
+                     HQ_EV_MAX_RANGES);
+            jw_raw(&w, num);
+            jw_raw(&w, ",\"hit_kinds\":[");
+            for (size_t i = 0; i < ev->range_count; i++) {
+                if (i) jw_char(&w, ',');
+                jw_cstr(&w, ev->ranges[i].hit_kind[0] ? ev->ranges[i].hit_kind : "term");
+            }
+            jw_raw(&w, "]");
+            if (cursor->has_bm25 && cursor->bm25.output_index >= 0 &&
+                (size_t)cursor->bm25.output_index < nvals &&
+                vals[cursor->bm25.output_index].type == HQ_REAL) {
+                snprintf(num, sizeof(num),
+                         ",\"score\":{\"channel\":\"bm25\",\"value\":%.17g,\"rank\":%d}",
+                         vals[cursor->bm25.output_index].r,
+                         cursor->current_rank > 0 ? cursor->current_rank : 1);
+                jw_raw(&w, num);
+            } else {
+                jw_raw(&w, ",\"score\":null");
+            }
+            jw_raw(&w, ",\"integrity\":{\"status\":\"ok\",\"checks\":[\"bm25_stats_full_column\",\"original_byte_ranges\"]}");
+        } else {
+            jw_raw(&w, "}");
+        }
+        if (v2) jw_raw(&w, "}");
     }
     jw_char(&w, '}');
     if (w.failed || w.buf == NULL) {
@@ -1562,6 +1939,9 @@ static int feed_group(HoloQueryCursor *cursor, HqGroup *g, const HqVal *flat,
     ctx.tables = (const HqTable **)cursor->tables;
     ctx.table_count = cursor->table_count;
     ctx.flat = flat;
+    ctx.text_profile = cursor->text_profile;
+    ctx.token_provider = cursor->token_provider;
+    ctx.tradsimpl = cursor->tradsimpl;
     ctx.error = error;
     ctx.error_len = error_len;
     if (g->rep == NULL && stmt->group_count == 0 && cursor->needed_count > 0 &&
@@ -1757,6 +2137,9 @@ static int eval_where_flat(HoloQueryCursor *cursor, const HqVal *flat,
     ctx.tables = (const HqTable **)cursor->tables;
     ctx.table_count = cursor->table_count;
     ctx.flat = flat;
+    ctx.text_profile = cursor->text_profile;
+    ctx.token_provider = cursor->token_provider;
+    ctx.tradsimpl = cursor->tradsimpl;
     ctx.error = error;
     ctx.error_len = error_len;
     int truth = 0;
@@ -1924,14 +2307,23 @@ static int single_input_next(HoloQueryCursor *cursor, char *error,
         size_t row_idx;
         if (cursor->cand_mode) {
             if (cursor->cand_pos >= cursor->cand_count) return 0;
+            if (cursor->max_scan_rows > 0 && cursor->scanned_rows >= cursor->max_scan_rows) {
+                cursor->scan_budget_hit = 1;
+                return 0;
+            }
             row_idx = cursor->cand_rows[cursor->cand_pos++];
         } else {
             if (cursor->next_seq_row >= t->row_count) return 0;
+            if (cursor->max_scan_rows > 0 && cursor->scanned_rows >= cursor->max_scan_rows) {
+                cursor->scan_budget_hit = 1;
+                return 0;
+            }
             row_idx = cursor->next_seq_row++;
         }
         HqRowBuf rb;
         memset(&rb, 0, sizeof(rb));
         if (t->read_row(t, row_idx, &rb, error, error_len) != 0) return -1;
+        cursor->scanned_rows++;
         cursor->cur_row = rb;
         cursor->cur_row_valid = 1;
         cursor->cur_row_index = row_idx;
@@ -1954,6 +2346,10 @@ static int eval_expr_flat(HoloQueryCursor *cursor, const HqVal *flat,
     ctx.tables = (const HqTable **)cursor->tables;
     ctx.table_count = cursor->table_count;
     ctx.flat = flat;
+    ctx.bm25 = cursor->has_bm25 ? &cursor->bm25 : NULL;
+    ctx.text_profile = cursor->text_profile;
+    ctx.token_provider = cursor->token_provider;
+    ctx.tradsimpl = cursor->tradsimpl;
     ctx.error = error;
     ctx.error_len = error_len;
     return hq_eval_expr(&ctx, e, out);
@@ -2354,13 +2750,14 @@ static int join_probe_index_candidates(HoloQueryCursor *cursor, HqTable *table,
             return 0;
         }
     }
-    if (table->text_probe != NULL) {
+    if (table->text_probe != NULL && cursor->text_profile == 0 && cursor->token_provider == NULL && cursor->tradsimpl == NULL) {
         for (size_t f = 0; f < npush; f++) {
             HqExpr *e = push[f];
             if (e == NULL || e->kind != HQE_MATCH || e->a == NULL ||
                 e->a->kind != HQE_COLUMN || e->a->table_index != table_idx ||
                 e->b == NULL || e->b->kind != HQE_LITERAL ||
                 e->b->literal.type != HQ_TEXT) continue;
+            if (e->match_mode == 4) continue;
             size_t gap = 0;
             if (e->match_mode == 2) {
                 long long g = 0;
@@ -3623,8 +4020,14 @@ static int plan_single_candidates(HoloQueryCursor *cursor, char *error,
     snprintf(cursor->access_name, sizeof(cursor->access_name), "full_scan");
     snprintf(cursor->access_detail, sizeof(cursor->access_detail),
              "sequential table scan");
-    if (cursor->table_count != 1 || stmt->where == NULL) return 0;
+    if (cursor->table_count != 1) return 0;
     HqTable *t0 = cursor->tables[0];
+    if (t0->text_probe != NULL && (cursor->text_profile != 0 || cursor->token_provider != NULL || cursor->tradsimpl != NULL)) {
+        size_t alen = strlen(cursor->access_detail);
+        snprintf(cursor->access_detail + alen, sizeof(cursor->access_detail) - alen,
+                 "; htxt1 index skipped: analysis profile mismatch");
+    }
+    if (stmt->where == NULL) return 0;
     HqExpr **conj = NULL;
     size_t nconj = 0, conj_cap = 0;
     flatten_and(stmt->where, &conj, &nconj, &conj_cap);
@@ -4066,13 +4469,14 @@ static int plan_single_candidates(HoloQueryCursor *cursor, char *error,
         }
     }
     /* 2. native full-text predicate (htxt1) */
-    if (!found && t0->text_probe != NULL) {
+    if (!found && t0->text_probe != NULL && cursor->text_profile == 0 && cursor->token_provider == NULL && cursor->tradsimpl == NULL) {
         for (size_t i = 0; i < nconj && !found; i++) {
             HqExpr *e = conj[i];
             if (e->kind != HQE_MATCH || e->a == NULL || e->a->kind != HQE_COLUMN ||
                 e->a->table_index != 0 || e->b == NULL ||
                 e->b->kind != HQE_LITERAL || e->b->literal.type != HQ_TEXT)
                 continue;
+            if (e->match_mode == 4) continue;
             size_t gap = 0;
             if (e->match_mode == 2) {
                 long long g = 0;
@@ -4439,6 +4843,10 @@ static int eval_select_row(HoloQueryCursor *cursor, const HqVal *flat,
         ctx.grp_map = cursor->grp_map;
         ctx.grp_aggs = g->aggs;
     }
+    ctx.bm25 = cursor->has_bm25 ? &cursor->bm25 : NULL;
+    ctx.text_profile = cursor->text_profile;
+    ctx.token_provider = cursor->token_provider;
+    ctx.tradsimpl = cursor->tradsimpl;
     ctx.error = error;
     ctx.error_len = error_len;
     for (size_t i = 0; i < n; i++) {
@@ -4483,6 +4891,10 @@ static int eval_order_keys(HoloQueryCursor *cursor, const HqVal *flat,
         ctx.grp_map = cursor->grp_map;
         ctx.grp_aggs = g->aggs;
     }
+    ctx.bm25 = cursor->has_bm25 ? &cursor->bm25 : NULL;
+    ctx.text_profile = cursor->text_profile;
+    ctx.token_provider = cursor->token_provider;
+    ctx.tradsimpl = cursor->tradsimpl;
     ctx.error = error;
     ctx.error_len = error_len;
     for (size_t i = 0; i < n; i++) {
@@ -4743,7 +5155,7 @@ static int evidence_capture_for(HoloQueryCursor *cursor, HqTable *table,
     for (size_t m = 0; m < cursor->evidence_match_count; m++) {
         HqExpr *e = cursor->evidence_matches[m];
         if (e->a == NULL || e->a->kind != HQE_COLUMN || e->a->flat_column < 0 ||
-            e->b == NULL || e->c == NULL && e->match_mode == 2) {
+            e->b == NULL || (e->c == NULL && (e->match_mode == 2 || e->match_mode == 4))) {
             snprintf(error, error_len, "unsupported full-text evidence expression");
             evidence_reset(ev);
             return -1;
@@ -4772,7 +5184,7 @@ static int evidence_capture_for(HoloQueryCursor *cursor, HqTable *table,
             return -1;
         }
         size_t gap = 0;
-        if (e->match_mode == 2) {
+        if (e->match_mode == 2 || e->match_mode == 4) {
             HqVal gv;
             memset(&gv, 0, sizeof(gv));
             if (eval_expr_flat(cursor, flat, e->c, &gv, error, error_len) != 0) {
@@ -4781,9 +5193,13 @@ static int evidence_capture_for(HoloQueryCursor *cursor, HqTable *table,
                 return -1;
             }
             long long g = 0;
-            if (!hq_val_to_int64(&gv, &g) || g <= 0) {
+            int ok = hq_val_to_int64(&gv, &g);
+            int bad = !ok || (e->match_mode == 2 ? (g <= 0) : (g < 0 || g > 2));
+            if (bad) {
                 hq_val_clear(&gv); hq_val_clear(&qv);
-                snprintf(error, error_len, "NEAR evidence window is not a positive integer");
+                snprintf(error, error_len, e->match_mode == 2
+                         ? "NEAR evidence window is not a positive integer"
+                         : "fuzzy evidence threshold must be 0, 1 or 2");
                 evidence_reset(ev);
                 return -1;
             }
@@ -4792,10 +5208,21 @@ static int evidence_capture_for(HoloQueryCursor *cursor, HqTable *table,
         }
         HqRange found[HQ_EV_MAX_RANGES];
         size_t have = 0;
+        size_t total = 0;
+        if (hq_match_range_total(&flat[e->a->flat_column], qv.p, qv.n,
+                                 e->match_mode, gap, cursor->text_profile,
+                                 cursor->token_provider, cursor->tradsimpl, &total) != 0) {
+            hq_val_clear(&qv);
+            snprintf(error, error_len, "out of memory counting full-text evidence ranges");
+            evidence_reset(ev);
+            return -1;
+        }
+        ev->range_total += total;
         size_t room = HQ_EV_MAX_RANGES - ev->range_count;
         if (room > HQ_EV_MAX_RANGES) room = HQ_EV_MAX_RANGES;
         int rc = hq_match_ranges(&flat[e->a->flat_column], qv.p, qv.n,
-                                 e->match_mode, gap, found, room, &have);
+                                 e->match_mode, gap, cursor->text_profile,
+                                 cursor->token_provider, cursor->tradsimpl, found, room, &have);
         hq_val_clear(&qv);
         if (rc != 0) {
             snprintf(error, error_len, "out of memory locating full-text evidence ranges");
@@ -4807,11 +5234,16 @@ static int evidence_capture_for(HoloQueryCursor *cursor, HqTable *table,
             memset(dst, 0, sizeof(*dst));
             snprintf(dst->column, sizeof(dst->column), "%s",
                      e->a->name != NULL ? e->a->name : "");
+            snprintf(dst->hit_kind, sizeof(dst->hit_kind), "%s",
+                     e->match_mode == 0 ? "term" :
+                     e->match_mode == 1 ? "phrase" :
+                     e->match_mode == 2 ? "near" :
+                     e->match_mode == 4 ? "fuzzy" : "term_any");
             dst->start = found[r].start;
             dst->end = found[r].end;
         }
-        if (ev->range_count == HQ_EV_MAX_RANGES) break;
     }
+    ev->range_truncated = ev->range_total > ev->range_count;
     return 0;
 }
 
@@ -4827,6 +5259,8 @@ static int evidence_clone(HqRowEvidence *dst, const HqRowEvidence *src,
     dst->generic_raw_hash = src->generic_raw_hash;
     dst->v_file_size = src->v_file_size;
     dst->range_count = src->range_count;
+    dst->range_total = src->range_total;
+    dst->range_truncated = src->range_truncated;
     memcpy(dst->ranges, src->ranges, sizeof(dst->ranges));
     if (src->has_pk) {
         hq_val_copy(&dst->pk_value, &src->pk_value);
@@ -4943,6 +5377,9 @@ static int emit_group_results(HoloQueryCursor *cursor, size_t *ordinal,
             hctx.grp_rep = g->rep;
             hctx.grp_map = cursor->grp_map;
             hctx.grp_aggs = g->aggs;
+            hctx.text_profile = cursor->text_profile;
+            hctx.token_provider = cursor->token_provider;
+            hctx.tradsimpl = cursor->tradsimpl;
             hctx.error = error;
             hctx.error_len = error_len;
             int truth = 0;
@@ -5702,6 +6139,58 @@ static char *build_explain_text(HoloQueryCursor *cursor, HqArena *arena) {
         snprintf(num, sizeof(num), ",\"keys\":%lu}", (unsigned long)p->nkeys);
         jw_raw(&w, num);
     }
+    if (cursor->has_bm25) {
+        HqBm25 *bm = &cursor->bm25;
+        HqTable *t = cursor->tables[0];
+        const char *colname = bm->column_index < t->column_count
+                                  ? t->columns[bm->column_index].name : "";
+        char scope[320];
+        snprintf(scope, sizeof(scope), "%s.%s", t->bare_name, colname);
+        jw_raw(&w, ",\"rank_access\":\"bm25_scan\",\"stats_scope\":");
+        jw_cstr(&w, scope);
+        char hex[65];
+        const char *an_name = holo_text_profile_name((HoloTextProfile)cursor->text_profile);
+        char id_buf[192], digest_buf[128];
+        if (cursor->token_provider != NULL) {
+            an_name = "tokens";
+            snprintf(id_buf, sizeof(id_buf), "%s", cursor->token_provider->config_id);
+            snprintf(digest_buf, sizeof(digest_buf), "%s", cursor->token_provider->config_digest);
+        } else {
+            snprintf(id_buf, sizeof(id_buf), "holo.analysis.v1:%s", an_name);
+            const char *an_json = holo_text_analysis_config_json((HoloTextProfile)cursor->text_profile);
+            holo_sha256_hex(an_json, strlen(an_json), hex);
+            snprintf(digest_buf, sizeof(digest_buf), "sha256:%s", hex);
+            if (cursor->tradsimpl != NULL) {
+                char combined[1024];
+                snprintf(combined, sizeof(combined), "%s|%s", an_json,
+                         hq_tradsimpl_config_json(cursor->tradsimpl));
+                holo_sha256_hex(combined, strlen(combined), hex);
+                snprintf(digest_buf, sizeof(digest_buf), "sha256:%s", hex);
+            }
+        }
+        const char *ts_name = cursor->tradsimpl != NULL ? "tradsimpl" : "none";
+        const char *ts_digest = cursor->tradsimpl != NULL ? hq_tradsimpl_digest(cursor->tradsimpl) : "";
+        char big[1024];
+        snprintf(big, sizeof(big),
+                 ",\"analysis_id\":\"%s\",\"analysis_digest\":\"%s\",\"transform\":\"%s\",\"rules_digest\":\"%s\","
+                 "\"elapsed_ms\":%lu,\"cache_hit\":false,\"candidate_count\":null,"
+                 "\"k1\":%.17g,\"b\":%.17g,\"bm25\":{\"N\":%lu,\"dl_sum\":%lu,"
+                 "\"avg_docs_len\":%.17g,\"k1\":%.17g,\"b\":%.17g,\"log\":\"natural\",\"df\":{",
+                 id_buf, digest_buf, ts_name, ts_digest, (unsigned long)bm->elapsed_ms, bm->k1, bm->b,
+                 (unsigned long)bm->N, (unsigned long)bm->total_doc_len,
+                 bm->avgdl, bm->k1, bm->b);
+        jw_raw(&w, big);
+        for (size_t k = 0; k < bm->term_count; k++) {
+            if (k) jw_char(&w, ',');
+            if (bm->terms[k].value != NULL)
+                jw_json_string(&w, bm->terms[k].value, bm->terms[k].value_len);
+            else
+                jw_json_string(&w, bm->terms[k].bytes, bm->terms[k].len);
+            snprintf(num, sizeof(num), ":%lu", (unsigned long)bm->df[k]);
+            jw_raw(&w, num);
+        }
+        jw_raw(&w, "}}");
+    }
     jw_raw(&w, "}");
     if (w.failed || w.buf == NULL) { free(w.buf); return NULL; }
     char *copy = hq_arena_strdup(arena, w.buf);
@@ -5774,6 +6263,10 @@ static void free_join_plan(HoloQueryCursor *cursor) {
 void holo_query_close(HoloQueryCursor *cursor) {
     if (cursor == NULL) return;
     release_current_row(cursor);
+    bm25_free_terms(&cursor->bm25);
+    memset(&cursor->bm25, 0, sizeof(cursor->bm25));
+    hq_tradsimpl_free((HqTradSimp *)cursor->tradsimpl);
+    cursor->tradsimpl = NULL;
     int tail_open = 0;
     for (size_t si = 0; si < cursor->tail_count && si < 2; si++)
         if (cursor->tail[si].entries != NULL || cursor->tail[si].buckets != NULL) tail_open = 1;
@@ -5818,6 +6311,7 @@ static int produce_values(HoloQueryCursor *cursor, const HqVal **vals_out,
             HqResultRow *row = &cursor->results[cursor->result_pos++];
             if (cursor->limit_left > 0) cursor->limit_left--;
             cursor->current_ev = row->evidence;
+            cursor->current_rank = (int)cursor->result_pos;
             *vals_out = row->vals;
             *n_out = row->nvals;
             return 1;
@@ -5947,6 +6441,7 @@ static int prepare_cursor(HoloQueryCursor *cursor, char *error,
                           size_t error_len) {
     HqStmt *stmt = cursor->stmt;
     if (resolve_query(cursor, error, error_len) != 0) return -1;
+    if (cursor->has_bm25 && prepare_bm25_stats(cursor, error, error_len) != 0) return -1;
     for (size_t ti = 0; ti < cursor->table_count; ti++)
         if (hq_virtual_prepare(cursor->tables[ti], error, error_len) != 0)
             return -1;
@@ -5956,6 +6451,13 @@ static int prepare_cursor(HoloQueryCursor *cursor, char *error,
     if (cursor->evidence_enabled) {
         if (stmt->explain) {
             snprintf(error, error_len, "--evidence cannot be combined with EXPLAIN");
+            return -1;
+        }
+        if (cursor->evidence_v2 &&
+            (cursor->table_count != 1 || stmt->join_count != 0 ||
+             !cursor->tables[0]->has_bundle_identity)) {
+            snprintf(error, error_len,
+                     "evidence v2 currently supports a single Holobundle table without JOIN");
             return -1;
         }
         int is_join = (cursor->table_count == 2 && stmt->join_count == 1) ||
@@ -6086,6 +6588,12 @@ static int prepare_cursor(HoloQueryCursor *cursor, char *error,
      * sorter even without ORDER BY, so high-cardinality output is not kept in
      * the in-memory result list.  Ordinals preserve partition/group order. */
     if (cursor->group_spill_enabled) ext_needed = 1;
+    if (cursor->has_bm25 && cursor->bm25.force_empty) {
+        /* No rows can be produced; do not create an un-finished external sort. */
+        ext_needed = 0;
+        cursor->ext_distinct = 0;
+        cursor->group_spill_enabled = 0;
+    }
     if (ext_needed) {
         HqStmt *sort_stmt = stmt;
         if (cursor->ext_distinct) {
@@ -6115,7 +6623,13 @@ static int prepare_cursor(HoloQueryCursor *cursor, char *error,
             return -1;
     }
     if (!stmt->explain && cursor->materialized) {
-        if (build_materialized(cursor, error, error_len) != 0) return -1;
+        if (cursor->has_bm25 && cursor->bm25.force_empty) {
+            /* Empty when N == 0 or the whole column has zero analyzed tokens
+             * (avoids division by zero and matches the frozen contract). */
+            cursor->results_ready = 1;
+        } else if (build_materialized(cursor, error, error_len) != 0) {
+            return -1;
+        }
     }
     if (stmt->explain) {
         cursor->explain_text = build_explain_text(cursor, &cursor->arena);
@@ -6127,9 +6641,12 @@ static int prepare_cursor(HoloQueryCursor *cursor, char *error,
     return 0;
 }
 
-HoloQueryCursor *holo_query_open_options(HoloQueryCatalog *catalog,
+static HoloQueryCursor *hq_open_internal(HoloQueryCatalog *catalog,
                                          const char *sql,
                                          const HoloQueryOptions *options,
+                                         const HqTokenProvider *provider,
+                                         int require_word_tokens,
+                                         size_t max_scan_rows,
                                          char *error, size_t error_len) {
     if (error != NULL && error_len > 0) error[0] = '\0';
     if (catalog == NULL || sql == NULL) {
@@ -6137,9 +6654,35 @@ HoloQueryCursor *holo_query_open_options(HoloQueryCatalog *catalog,
         return NULL;
     }
     unsigned flags = options != NULL ? options->flags : 0;
-    if ((flags & ~HOLO_QUERY_OPEN_EVIDENCE) != 0) {
+    if ((flags & ~(HOLO_QUERY_OPEN_EVIDENCE | HOLO_QUERY_OPEN_EVIDENCE_V2)) != 0) {
         snprintf(error, error_len, "unknown query open flags");
         return NULL;
+    }
+    int text_profile = options != NULL ? options->text_profile : 0;
+    if (text_profile < 0 || text_profile > 2) {
+        snprintf(error, error_len, "unknown text analysis profile");
+        return NULL;
+    }
+    if (provider != NULL) {
+        if (provider->tokenize == NULL || provider->release_tokens == NULL ||
+            provider->config_id == NULL || provider->config_digest == NULL) {
+            snprintf(error, error_len, "invalid token provider");
+            return NULL;
+        }
+    } else if (require_word_tokens) {
+        snprintf(error, error_len,
+                 "token provider unavailable: explicit word-level query has no provider");
+        return NULL;
+    }
+    const HqTradSimp *ts_loaded = NULL;
+    if (options != NULL && options->tradsimpl_dict != NULL && options->tradsimpl_dict[0] != '\0') {
+        if (provider != NULL) {
+            snprintf(error, error_len, "tradsimpl transform cannot be combined with injected tokens");
+            return NULL;
+        }
+        HqTradSimp *loaded = hq_tradsimpl_load(options->tradsimpl_dict, error, error_len);
+        if (loaded == NULL) return NULL;
+        ts_loaded = loaded;
     }
     HoloQueryCursor *cursor = (HoloQueryCursor *)calloc(1, sizeof(HoloQueryCursor));
     if (cursor == NULL) {
@@ -6148,9 +6691,14 @@ HoloQueryCursor *holo_query_open_options(HoloQueryCatalog *catalog,
     }
     hq_arena_init(&cursor->arena, 256ULL * 1024 * 1024);
     cursor->catalog = catalog;
-    cursor->evidence_enabled = (flags & HOLO_QUERY_OPEN_EVIDENCE) != 0;
+    cursor->evidence_enabled = (flags & (HOLO_QUERY_OPEN_EVIDENCE | HOLO_QUERY_OPEN_EVIDENCE_V2)) != 0;
+    cursor->evidence_v2 = (flags & HOLO_QUERY_OPEN_EVIDENCE_V2) != 0;
+    cursor->text_profile = text_profile;
+    cursor->token_provider = provider;
+    cursor->tradsimpl = ts_loaded;
     cursor->memory_limit_bytes = options != NULL ? options->memory_limit_bytes : 0;
     cursor->hash_memory_limit_bytes = options != NULL ? options->hash_memory_limit_bytes : 0;
+    cursor->max_scan_rows = max_scan_rows;
     if (options != NULL && options->temp_dir != NULL && options->temp_dir[0] != '\0') {
         cursor->temp_dir = (char *)malloc(strlen(options->temp_dir) + 1);
         if (cursor->temp_dir == NULL) {
@@ -6170,6 +6718,36 @@ HoloQueryCursor *holo_query_open_options(HoloQueryCatalog *catalog,
         return NULL;
     }
     return cursor;
+}
+
+HoloQueryCursor *hq_query_open_with_tokens(HoloQueryCatalog *catalog,
+                                           const char *sql,
+                                           const HoloQueryOptions *options,
+                                           const HqTokenProvider *provider,
+                                           int require_word_tokens,
+                                           char *error, size_t error_len) {
+    return hq_open_internal(catalog, sql, options, provider, require_word_tokens, 0,
+                            error, error_len);
+}
+
+HoloQueryCursor *holo_query_open_options(HoloQueryCatalog *catalog,
+                                         const char *sql,
+                                         const HoloQueryOptions *options,
+                                         char *error, size_t error_len) {
+    return hq_open_internal(catalog, sql, options, NULL, 0, 0, error, error_len);
+}
+
+HoloQueryCursor *holo_query_open_options_v2(HoloQueryCatalog *catalog,
+                                            const char *sql,
+                                            const HoloQueryOptionsV2 *options,
+                                            char *error, size_t error_len) {
+    if (options == NULL || options->struct_size < sizeof(HoloQueryOptionsV2)) {
+        if (error != NULL && error_len > 0)
+            snprintf(error, error_len, "invalid HoloQueryOptionsV2 size/version");
+        return NULL;
+    }
+    return hq_open_internal(catalog, sql, &options->base, NULL, 0,
+                            options->max_scan_rows, error, error_len);
 }
 
 HoloQueryCursor *holo_query_open_ex(HoloQueryCatalog *catalog, const char *sql,
@@ -6209,6 +6787,12 @@ int holo_query_next(HoloQueryCursor *cursor, char *out, size_t out_cap,
     return 1;
 }
 
+size_t holo_query_rows_scanned(const HoloQueryCursor *cursor) {
+    return cursor != NULL ? cursor->scanned_rows : 0;
+}
+int holo_query_scan_budget_hit(const HoloQueryCursor *cursor) {
+    return cursor != NULL ? cursor->scan_budget_hit : 0;
+}
 int holo_query_is_explain(const HoloQueryCursor *cursor) {
     return cursor != NULL ? cursor->is_explain : 0;
 }

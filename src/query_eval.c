@@ -2,6 +2,7 @@
 /* holo-query value model, tokenizer, expression evaluation and aggregates. */
 #include "query_internal.h"
 #include "holo/json.h"
+#include "holo/text_analysis.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -375,7 +376,192 @@ int hq_tokenize_bytes(const unsigned char *text, size_t len, HqTokList *out) {
     return 0;
 }
 
+static int tok_push_full(HqTokList *list, const unsigned char *bytes, size_t len,
+                         size_t offset, size_t full_len) {
+    if (list->count == list->cap) {
+        size_t next = list->cap ? list->cap * 2 : 32;
+        HqTok *grown = (HqTok *)realloc(list->items, next * sizeof(HqTok));
+        if (grown == NULL) return -1;
+        list->items = grown;
+        list->cap = next;
+    }
+    HqTok *t = &list->items[list->count];
+    memset(t, 0, sizeof(*t));
+    unsigned char *val = (unsigned char *)malloc(len ? len : 1);
+    if (val == NULL) return -1;
+    if (len) memcpy(val, bytes, len);
+    t->value = val;
+    t->value_len = len;
+    size_t copy = len < 15 ? len : 15;
+    memcpy(t->bytes, bytes, copy);
+    t->bytes[copy] = '\0';
+    t->len = (unsigned char)copy;
+    t->offset = offset;
+    t->full_len = full_len;
+    list->count++;
+    return 0;
+}
+
+int hq_tokenize_profile(int profile, const unsigned char *text, size_t len,
+                        HqTokList *out, char *error, size_t error_len) {
+    if (profile == 0) return hq_tokenize_bytes(text, len, out);
+    memset(out, 0, sizeof(*out));
+    HoloTextAnalysis a;
+    if (holo_text_analyze(text, len, (HoloTextProfile)profile, &a, error, error_len) != 0)
+        return -1;
+    HoloTextRange *tokens = NULL;
+    size_t nt = 0;
+    if (holo_text_tokenize(&a, &tokens, &nt, error, error_len) != 0) {
+        holo_text_analysis_free(&a);
+        return -1;
+    }
+    for (size_t i = 0; i < nt; i++) {
+        size_t nr = 0; int flags = 0;
+        if (holo_text_map_range(&a, tokens[i].start, tokens[i].end, NULL, 0, &nr,
+                                &flags, error, error_len) != 0 || nr == 0) {
+            free(tokens); holo_text_analysis_free(&a); hq_tok_list_free(out);
+            if (nr == 0 && error != NULL && error_len > 0 && error[0] == '\0')
+                snprintf(error, error_len, "token mapping produced no original range");
+            return -1;
+        }
+        HoloTextRange *ranges = (HoloTextRange *)malloc(nr * sizeof(HoloTextRange));
+        if (ranges == NULL) {
+            free(tokens); holo_text_analysis_free(&a); hq_tok_list_free(out);
+            if (error != NULL && error_len > 0) snprintf(error, error_len, "out of memory mapping token");
+            return -1;
+        }
+        size_t got = 0;
+        if (holo_text_map_range(&a, tokens[i].start, tokens[i].end, ranges, nr, &got,
+                                &flags, error, error_len) != 0 || got == 0) {
+            free(ranges); free(tokens); holo_text_analysis_free(&a); hq_tok_list_free(out);
+            if (error != NULL && error_len > 0 && error[0] == '\0')
+                snprintf(error, error_len, "token mapping failed");
+            return -1;
+        }
+        size_t os = ranges[0].start, oe = ranges[got - 1].end;
+        free(ranges);
+        if (tok_push_full(out, a.text + tokens[i].start, tokens[i].end - tokens[i].start,
+                          os, oe - os) != 0) {
+            free(tokens); holo_text_analysis_free(&a); hq_tok_list_free(out);
+            if (error != NULL && error_len > 0) snprintf(error, error_len, "out of memory tokenizing text");
+            return -1;
+        }
+    }
+    free(tokens);
+    holo_text_analysis_free(&a);
+    return 0;
+}
+
+int hq_tokenize_env(int profile, const HqTokenProvider *provider, int role,
+                    const unsigned char *text, size_t len, HqTokList *out,
+                    char *error, size_t error_len) {
+    if (provider == NULL)
+        return hq_tokenize_profile(profile, text, len, out, error, error_len);
+    if (provider->tokenize == NULL || provider->release_tokens == NULL) {
+        if (error != NULL) snprintf(error, error_len, "token provider is unavailable (incomplete interface)");
+        return -1;
+    }
+    HqRetrievalTokenInput *rt = NULL;
+    size_t n = 0;
+    if (provider->tokenize(provider->ctx, role, text, len, &rt, &n, error, error_len) != 0)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    for (size_t i = 0; i < n; i++) {
+        if (tok_push_full(out, rt[i].text, rt[i].text_len, rt[i].original_start,
+                          rt[i].original_end - rt[i].original_start) != 0) {
+            provider->release_tokens(provider->ctx, rt, n);
+            hq_tok_list_free(out);
+            if (error != NULL) snprintf(error, error_len, "out of memory copying injected tokens");
+            return -1;
+        }
+    }
+    provider->release_tokens(provider->ctx, rt, n);
+    return 0;
+}
+
+/* T05 fuzzy operations compare complete tokens even when the legacy htxt1
+ * profile is selected.  Legacy exact matching keeps its 15-byte prefix; fuzzy
+ * uses the same token boundaries/ASCII lowercasing with full token values
+ * (including CJK single code points and emoji). */
+static int hq_tokenize_bytes_full(const unsigned char *text, size_t len, HqTokList *out) {
+    memset(out, 0, sizeof(*out));
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = text[i];
+        if (c < 0x80) {
+            if (!isalnum(c)) { i++; continue; }
+            size_t start = i;
+            while (i < len && text[i] < 0x80 && isalnum(text[i])) i++;
+            size_t n = i - start;
+            unsigned char *tmp = (unsigned char *)malloc(n ? n : 1);
+            if (!tmp) { hq_tok_list_free(out); return -1; }
+            for (size_t k = 0; k < n; k++) tmp[k] = (unsigned char)tolower(text[start + k]);
+            int rc = tok_push_full(out, tmp, n, start, n);
+            free(tmp);
+            if (rc != 0) { hq_tok_list_free(out); return -1; }
+        } else {
+            size_t n = 1;
+            if ((c & 0xe0) == 0xc0) n = 2; else if ((c & 0xf0) == 0xe0) n = 3; else if ((c & 0xf8) == 0xf0) n = 4;
+            if (i + n > len) n = len - i;
+            if (n > 1) for (size_t k = 1; k < n; k++) if ((text[i + k] & 0xc0) != 0x80) { n = k; break; }
+            if (tok_push_full(out, text + i, n, i, n) != 0) { hq_tok_list_free(out); return -1; }
+            i += n;
+        }
+    }
+    return 0;
+}
+int hq_tokenize_fuzzy_terms(int profile, const HqTokenProvider *provider,
+                                   const HqTradSimp *ts, int role,
+                                   const unsigned char *text, size_t len,
+                                   HqTokList *out, char *error, size_t error_len) {
+    if (profile == 0 && provider == NULL) {
+        if (ts == NULL) return hq_tokenize_bytes_full(text, len, out);
+        return hq_tokenize_env_ts(1, NULL, ts, role, text, len, out, error, error_len);
+    }
+    return hq_tokenize_env_ts(profile, provider, ts, role, text, len, out, error, error_len);
+}
+
+int hq_tokenize_env_ts(int profile, const HqTokenProvider *provider,
+                       const HqTradSimp *ts, int role,
+                       const unsigned char *text, size_t len, HqTokList *out,
+                       char *error, size_t error_len) {
+    if (ts == NULL)
+        return hq_tokenize_env(profile, provider, role, text, len, out, error, error_len);
+    if (provider != NULL) {
+        if (error != NULL) snprintf(error, error_len, "tradsimpl transform cannot be combined with injected tokens");
+        return -1;
+    }
+    unsigned char *ttext = NULL; size_t tlen = 0;
+    HqTradSimpMap *map = NULL; size_t mcount = 0;
+    HqTradSimpHit *hits = NULL; size_t hcount = 0;
+    if (hq_tradsimpl_transform(ts, text, len, &ttext, &tlen, &map, &mcount,
+                               &hits, &hcount, error, error_len) != 0)
+        return -1;
+    HqTokList tmp;
+    if (hq_tokenize_profile(profile, ttext, tlen, &tmp, error, error_len) != 0) {
+        free(ttext); free(map); free(hits);
+        return -1;
+    }
+    for (size_t i = 0; i < tmp.count; i++) {
+        HqTok *t = &tmp.items[i];
+        size_t ts_start = t->offset, ts_end = t->offset + t->full_len;
+        size_t os = (size_t)-1, oe = 0;
+        for (size_t k = 0; k < mcount; k++) {
+            if (map[k].out_end <= ts_start || map[k].out_start >= ts_end) continue;
+            if (os == (size_t)-1 || map[k].orig_start < os) os = map[k].orig_start;
+            if (map[k].orig_end > oe) oe = map[k].orig_end;
+        }
+        if (os == (size_t)-1) { os = 0; oe = 0; }
+        t->offset = os;
+        t->full_len = oe > os ? oe - os : 0;
+    }
+    free(ttext); free(map); free(hits);
+    *out = tmp;
+    return 0;
+}
+
 void hq_tok_list_free(HqTokList *list) {
+    for (size_t i = 0; i < list->count; i++) free(list->items[i].value);
     free(list->items);
     memset(list, 0, sizeof(*list));
 }
@@ -638,16 +824,116 @@ static int glob_match(const HqVal *val, const HqVal *pat) {
 /* ---- full-text predicate over one value -------------------------------- */
 
 static int tok_eq(const HqTok *a, const HqTok *b) {
+    if (a->value != NULL || b->value != NULL) {
+        if (a->value == NULL || b->value == NULL) return 0;
+        return a->value_len == b->value_len &&
+               (a->value_len == 0 || memcmp(a->value, b->value, a->value_len) == 0);
+    }
     return a->len == b->len && memcmp(a->bytes, b->bytes, a->len) == 0;
 }
 
+/* Advance by one starting token so overlapping phrases remain observable.
+ * Ranges always refer to the original bytes, including skipped separators. */
+static int next_phrase(const HqTokList *doc, const HqTokList *q,
+                       size_t *cursor, HqRange *hit) {
+    if (!q->count || q->count > doc->count) return 0;
+    while (*cursor <= doc->count - q->count) {
+        size_t start = (*cursor)++, k = 0;
+        while (k < q->count && tok_eq(&doc->items[start + k], &q->items[k])) k++;
+        if (k == q->count) {
+            const HqTok *last = &doc->items[start + k - 1];
+            hit->start = doc->items[start].offset;
+            hit->end = last->offset + last->full_len;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+#define HQ_FUZZY_MAX_TOKEN_CP 512
+#define HQ_FUZZY_STEP_BUDGET 1000000
+
+static const unsigned char *fuzzy_tok_text(const HqTok *t, size_t *len) {
+    if (t->value != NULL) { *len = t->value_len; return t->value; }
+    *len = t->len;
+    return (const unsigned char *)t->bytes;
+}
+
+static int fuzzy_token_min_distance(const HqTok *dt, const HqTokList *q,
+                                    int threshold, size_t *steps_left,
+                                    int *best_out, char *error, size_t error_len) {
+    uint32_t *dcps = NULL; size_t dn = 0;
+    size_t dtlen = 0;
+    const unsigned char *dttext = fuzzy_tok_text(dt, &dtlen);
+    if (hq_utf8_to_cps(dttext, dtlen, &dcps, &dn, error, error_len) != 0)
+        return -1;
+    if (dn > HQ_FUZZY_MAX_TOKEN_CP) {
+        free(dcps);
+        if (error != NULL) snprintf(error, error_len,
+                                    "fuzzy token exceeds length budget (%d code points)",
+                                    HQ_FUZZY_MAX_TOKEN_CP);
+        return -1;
+    }
+    int best = threshold + 1;
+    for (size_t i = 0; i < q->count; i++) {
+        uint32_t *qcps = NULL; size_t qn = 0;
+        size_t qtlen = 0;
+        const unsigned char *qttext = fuzzy_tok_text(&q->items[i], &qtlen);
+        if (hq_utf8_to_cps(qttext, qtlen, &qcps, &qn, error, error_len) != 0) { free(dcps); return -1; }
+        if (qn > HQ_FUZZY_MAX_TOKEN_CP) {
+            free(qcps); free(dcps);
+            if (error != NULL) snprintf(error, error_len,
+                                        "fuzzy query token exceeds length budget (%d code points)",
+                                        HQ_FUZZY_MAX_TOKEN_CP);
+            return -1;
+        }
+        if (*steps_left == 0) {
+            free(qcps); free(dcps);
+            if (error != NULL) snprintf(error, error_len, "fuzzy computation budget exhausted");
+            return -1;
+        }
+        int d = 0; size_t used = 0;
+        if (hq_levenshtein_cps(dcps, dn, qcps, qn, threshold, *steps_left, &used,
+                               &d, error, error_len) != 0) {
+            free(qcps); free(dcps);
+            return -1;
+        }
+        *steps_left -= used;
+        if (d < best) best = d;
+        free(qcps);
+        if (best == 0) break;
+    }
+    free(dcps);
+    *best_out = best;
+    return 0;
+}
+
+static int fuzzy_min_distance_tokens(const HqTokList *doc, const HqTokList *q,
+                                     int threshold, int *best_out, char *error,
+                                     size_t error_len) {
+    int best = threshold + 1;
+    size_t steps_left = HQ_FUZZY_STEP_BUDGET;
+    for (size_t i = 0; i < doc->count; i++) {
+        int d = threshold + 1;
+        if (fuzzy_token_min_distance(&doc->items[i], q, threshold, &steps_left, &d,
+                                     error, error_len) != 0) return -1;
+        if (d < best) best = d;
+        if (best == 0) break;
+    }
+    *best_out = best;
+    return 0;
+}
+
 static int match_tokens_text(const HqVal *val, const HqTokList *q, int mode,
-                             size_t gap, int *result) {
+                             size_t gap, int profile, const HqTokenProvider *provider,
+                             const HqTradSimp *ts,
+                             int *result) {
     *result = 0;
     if (val->type == HQ_NULL) return 0; /* unknown handled by caller */
     if (val->type != HQ_TEXT) { *result = 0; return 1; }
     HqTokList doc;
-    if (hq_tokenize_bytes(val->p, val->n, &doc) != 0) return -1;
+    if (hq_tokenize_env_ts(profile, provider, ts, HQ_TOKEN_ROLE_DOC, val->p, val->n,
+                           &doc, NULL, 0) != 0) return -1;
     if (mode == 0) {
         int all = 1;
         for (size_t t = 0; t < q->count && all; t++) {
@@ -659,11 +945,15 @@ static int match_tokens_text(const HqVal *val, const HqTokList *q, int mode,
         }
         *result = all;
     } else if (mode == 1) {
-        if (q->count == 0 || doc.count < q->count) { hq_tok_list_free(&doc); return 1; }
-        for (size_t start = 0; start + q->count <= doc.count; start++) {
-            size_t k = 0;
-            while (k < q->count && tok_eq(&doc.items[start + k], &q->items[k])) k++;
-            if (k == q->count) { *result = 1; break; }
+        size_t cursor = 0;
+        HqRange hit;
+        *result = next_phrase(&doc, q, &cursor, &hit);
+    } else if (mode == 3) {
+        /* MATCH_ANY: the document contains at least one distinct query token. */
+        for (size_t t = 0; t < q->count && !*result; t++) {
+            for (size_t i = 0; i < doc.count; i++) {
+                if (tok_eq(&doc.items[i], &q->items[t])) { *result = 1; break; }
+            }
         }
     } else {
         /* Near: query tokens fit in a window of `gap` token positions. */
@@ -718,20 +1008,49 @@ static int match_tokens_text(const HqVal *val, const HqTokList *q, int mode,
     return 1;
 }
 
-int hq_match_ranges(const HqVal *value, const unsigned char *query,
-                    size_t query_len, int mode, size_t gap, HqRange *out,
-                    size_t cap, size_t *count) {
+/* Shared range collector.  With out == NULL nothing is written and every
+ * match is counted; otherwise at most cap ranges are materialised. */
+static int match_ranges_impl(const HqVal *value, const unsigned char *query,
+                             size_t query_len, int mode, size_t gap,
+                             int profile, const HqTokenProvider *provider,
+                             const HqTradSimp *ts,
+                             HqRange *out, size_t cap, size_t *count) {
     if (count != NULL) *count = 0;
-    if (value == NULL || value->type != HQ_TEXT || out == NULL || cap == 0) return 0;
+    if (value == NULL || value->type != HQ_TEXT || (out == NULL && cap == 0)) return 0;
     HqTokList doc, q;
-    if (hq_tokenize_bytes(value->p, value->n, &doc) != 0) return -1;
-    if (hq_tokenize_bytes(query ? query : (const unsigned char *)"",
-                          query ? query_len : 0, &q) != 0) {
+    if ((mode == 4 ? hq_tokenize_fuzzy_terms(profile, provider, ts, HQ_TOKEN_ROLE_DOC, value->p, value->n,
+                                              &doc, NULL, 0)
+                   : hq_tokenize_env_ts(profile, provider, ts, HQ_TOKEN_ROLE_DOC, value->p, value->n,
+                                        &doc, NULL, 0)) != 0) return -1;
+    if ((mode == 4 ? hq_tokenize_fuzzy_terms(profile, provider, ts, HQ_TOKEN_ROLE_QUERY,
+                                              query ? query : (const unsigned char *)"",
+                                              query ? query_len : 0, &q, NULL, 0)
+                   : hq_tokenize_env_ts(profile, provider, ts, HQ_TOKEN_ROLE_QUERY,
+                                        query ? query : (const unsigned char *)"",
+                                        query ? query_len : 0, &q, NULL, 0)) != 0) {
         hq_tok_list_free(&doc);
         return -1;
     }
     size_t used = 0;
-    if (mode == 0) {
+    if (mode == 4) {
+        size_t steps_left = HQ_FUZZY_STEP_BUDGET;
+        for (size_t i = 0; i < doc.count; i++) {
+            int d = (int)gap + 1;
+            if (fuzzy_token_min_distance(&doc.items[i], &q, (int)gap, &steps_left, &d,
+                                         NULL, 0) != 0) {
+                hq_tok_list_free(&doc); hq_tok_list_free(&q);
+                return -1;
+            }
+            if (d <= (int)gap) {
+                if (out != NULL && used < cap) {
+                    out[used].start = doc.items[i].offset;
+                    out[used].end = doc.items[i].offset + doc.items[i].full_len;
+                }
+                used++;
+            }
+        }
+        if (out != NULL && used > cap) used = cap;
+    } else if (mode == 0 || mode == 3) {
         for (size_t t = 0; t < q.count && used < cap; t++) {
             int dup = 0;
             for (size_t k = 0; k < t; k++) {
@@ -740,27 +1059,19 @@ int hq_match_ranges(const HqVal *value, const unsigned char *query,
             if (dup) continue;
             for (size_t i = 0; i < doc.count; i++) {
                 if (tok_eq(&doc.items[i], &q.items[t])) {
-                    out[used].start = doc.items[i].offset;
-                    out[used].end = doc.items[i].offset + doc.items[i].full_len;
+                    if (used >= cap) break;
+                    if (out != NULL) {
+                        out[used].start = doc.items[i].offset;
+                        out[used].end = doc.items[i].offset + doc.items[i].full_len;
+                    }
                     used++;
-                    break;
                 }
             }
         }
     } else if (mode == 1) {
-        if (q.count > 0 && doc.count >= q.count) {
-            for (size_t start = 0; start + q.count <= doc.count && used < cap; start++) {
-                size_t k = 0;
-                while (k < q.count && tok_eq(&doc.items[start + k], &q.items[k])) k++;
-                if (k == q.count) {
-                    HqTok *first = &doc.items[start];
-                    HqTok *last = &doc.items[start + q.count - 1];
-                    out[used].start = first->offset;
-                    out[used].end = last->offset + last->full_len;
-                    used++;
-                }
-            }
-        }
+        size_t cursor = 0;
+        HqRange tmp;
+        while (used < cap && next_phrase(&doc, &q, &cursor, used < cap && out != NULL ? &out[used] : &tmp)) used++;
     } else if (gap > 0 && doc.count > 0 && q.count <= gap) {
         HqTok *uniq = (HqTok *)calloc(q.count ? q.count : 1, sizeof(HqTok));
         size_t *need = (size_t *)calloc(q.count ? q.count : 1, sizeof(size_t));
@@ -792,8 +1103,10 @@ int hq_match_ranges(const HqVal *value, const unsigned char *query,
             }
             while (covered == q.count) {
                 if (right - left + 1 <= gap) {
-                    out[used].start = doc.items[left].offset;
-                    out[used].end = doc.items[right].offset + doc.items[right].full_len;
+                    if (out != NULL) {
+                        out[used].start = doc.items[left].offset;
+                        out[used].end = doc.items[right].offset + doc.items[right].full_len;
+                    }
                     used++;
                     break;
                 }
@@ -811,6 +1124,27 @@ int hq_match_ranges(const HqVal *value, const unsigned char *query,
     hq_tok_list_free(&q);
     if (count != NULL) *count = used;
     return 0;
+}
+
+int hq_match_ranges(const HqVal *value, const unsigned char *query,
+                    size_t query_len, int mode, size_t gap, int profile,
+                    const HqTokenProvider *provider, const HqTradSimp *ts,
+                    HqRange *out, size_t cap, size_t *count) {
+    if (count != NULL) *count = 0;
+    if (out == NULL || cap == 0) return 0;
+    return match_ranges_impl(value, query, query_len, mode, gap, profile, provider, ts, out, cap, count);
+}
+
+int hq_match_range_total(const HqVal *value, const unsigned char *query,
+                         size_t query_len, int mode, size_t gap, int profile,
+                         const HqTokenProvider *provider, const HqTradSimp *ts,
+                         size_t *total) {
+    if (total != NULL) *total = 0;
+    size_t n = 0;
+    int rc = match_ranges_impl(value, query, query_len, mode, gap, profile, provider, ts, NULL,
+                               (size_t)-1, &n);
+    if (total != NULL) *total = n;
+    return rc;
 }
 
 /* ---- scalar functions -------------------------------------------------- */
@@ -984,6 +1318,7 @@ static int json_value_to_hq(const HoloJsonValue *value, HqVal *out,
 
 static int json_buf_append(char **buf, size_t *len, size_t *cap,
                            const char *text, size_t text_len) {
+    if (text_len >= SIZE_MAX - *len) return -1;
     if (*len + text_len + 1 > *cap) {
         size_t next = *cap ? *cap : 64;
         while (next < *len + text_len + 1) {
@@ -2379,6 +2714,143 @@ static int hq_printf_format(const HqVal *args, size_t argc,
     return 0;
 }
 
+/* Display spans are separate from evidence. Never insert markers into the
+ * source or use a capped evidence list for counting or highlighting. */
+static int eval_phrase_display(HqEval *ctx, const HqExpr *e, const HqVal *args,
+                               HqVal *out) {
+    int snippet = strcasecmp(e->name, "SNIPPET") == 0;
+    int count_only = strcasecmp(e->name, "PHRASE_COUNT") == 0;
+    hq_val_set_null(out);
+    if (e->arg_count != 2 && !(snippet && e->arg_count == 3)) {
+        snprintf(ctx->error, ctx->error_len, "%s expects %s arguments", e->name,
+                 snippet ? "two or three" : "two");
+        return -1;
+    }
+    for (size_t i = 0; i < e->arg_count; i++)
+        if (args[i].type == HQ_NULL) return 0;
+    if (args[0].type != HQ_TEXT || args[1].type != HQ_TEXT) {
+        snprintf(ctx->error, ctx->error_len, "%s expects TEXT and a TEXT phrase", e->name);
+        return -1;
+    }
+    size_t radius = 24;
+    if (e->arg_count == 3) {
+        if (args[2].type != HQ_INT || args[2].i < 0 || args[2].i > 4096) {
+            snprintf(ctx->error, ctx->error_len, "SNIPPET radius must be an integer from 0 to 4096");
+            return -1;
+        }
+        radius = (size_t)args[2].i;
+    }
+    const unsigned char *text = args[0].p;
+    size_t n = args[0].n, cursor = 0, len = 0, cap = 0;
+    HqTokList doc = {0}, q = {0};
+    HqRange hit;
+    char *buf = NULL;
+    if (hq_tokenize_env_ts(ctx->text_profile, ctx->token_provider, ctx->tradsimpl, HQ_TOKEN_ROLE_QUERY,
+                        args[1].p, args[1].n, &q, NULL, 0) != 0) goto oom;
+    if (!q.count) {
+        hq_tok_list_free(&q);
+        snprintf(ctx->error, ctx->error_len, "full-text query has no tokens");
+        return -1;
+    }
+    if (hq_tokenize_env_ts(ctx->text_profile, ctx->token_provider, ctx->tradsimpl, HQ_TOKEN_ROLE_DOC,
+                        text, n, &doc, NULL, 0) != 0) goto oom;
+    if (count_only) {
+        long long count = 0;
+        while (next_phrase(&doc, &q, &cursor, &hit)) count++;
+        hq_val_set_int(out, count);
+        goto done;
+    }
+    int found = next_phrase(&doc, &q, &cursor, &hit);
+    size_t left = 0, right = n;
+    if (snippet) {
+        if (!found) goto done;
+        left = hit.start;
+        right = hit.end;
+        for (size_t i = 0; left && i < radius; i++) {
+            left--;
+            while (left && (text[left] & 0xc0) == 0x80) left--;
+        }
+        for (size_t i = 0; right < n && i < radius; i++)
+            right += (size_t)utf8_step(text, n, right);
+    }
+    const char *s = text ? (const char *)text : "";
+    const char *ellipsis = "\xe2\x80\xa6";
+    if (left && json_buf_append(&buf, &len, &cap, ellipsis, 3)) goto oom;
+    size_t pos = left;
+    while (found) {
+        HqRange span = hit;
+        /* Only the first hit is marked in a snippet. Merge overlapping
+         * spans in full text without nesting markers or duplicating bytes. */
+        while ((found = !snippet && next_phrase(&doc, &q, &cursor, &hit))) {
+            if (hit.start >= span.end) break;
+            span.end = hit.end;
+        }
+        if (json_buf_append(&buf, &len, &cap, s + pos, span.start - pos) ||
+            json_buf_append(&buf, &len, &cap, "[", 1) ||
+            json_buf_append(&buf, &len, &cap, s + span.start, span.end - span.start) ||
+            json_buf_append(&buf, &len, &cap, "]", 1)) goto oom;
+        pos = span.end;
+    }
+    if (json_buf_append(&buf, &len, &cap, s + pos, right - pos) ||
+        (right < n && json_buf_append(&buf, &len, &cap, ellipsis, 3))) goto oom;
+    hq_val_set_text_borrowed(out, buf, len);
+    out->owned = 1;
+done:
+    hq_tok_list_free(&doc);
+    hq_tok_list_free(&q);
+    return 0;
+oom:
+    free(buf);
+    hq_tok_list_free(&doc);
+    hq_tok_list_free(&q);
+    snprintf(ctx->error, ctx->error_len, "out of memory evaluating %s", e->name);
+    return -1;
+}
+
+/* BM25 projection: uses corpus statistics prepared by the executor over the
+ * complete fixed column.  The expression's flat_column is resolved in
+ * query_exec.c; this function only reads the current row value. */
+static int eval_bm25(HqEval *ctx, const HqExpr *e, HqVal *out) {
+    hq_val_set_null(out);
+    if (ctx->bm25 == NULL || !ctx->bm25->active) {
+        snprintf(ctx->error, ctx->error_len,
+                 "BM25 is only supported as a single top-level projection of one single-table TEXT column");
+        return -1;
+    }
+    if (ctx->flat == NULL || e->flat_column < 0) {
+        snprintf(ctx->error, ctx->error_len, "BM25 is not available in this query shape");
+        return -1;
+    }
+    const HqBm25 *bm = ctx->bm25;
+    const HqVal *col = &ctx->flat[e->flat_column];
+    if (col->type == HQ_NULL) return 0;
+    if (col->type != HQ_TEXT || bm->force_empty || bm->avgdl <= 0.0 || bm->term_count == 0) {
+        hq_val_set_real(out, 0.0);
+        return 0;
+    }
+    HqTokList doc;
+    if (hq_tokenize_env_ts(ctx->text_profile, ctx->token_provider, ctx->tradsimpl, HQ_TOKEN_ROLE_DOC,
+                        col->p, col->n, &doc, NULL, 0) != 0) {
+        snprintf(ctx->error, ctx->error_len, "out of memory tokenizing BM25 document");
+        return -1;
+    }
+    double dl = (double)doc.count;
+    double score = 0.0;
+    for (size_t t = 0; t < bm->term_count; t++) {
+        size_t tf = 0;
+        for (size_t i = 0; i < doc.count; i++)
+            if (tok_eq(&doc.items[i], &bm->terms[t])) tf++;
+        if (tf == 0) continue;
+        double denom = (double)tf + bm->k1 * (1.0 - bm->b + bm->b * dl / bm->avgdl);
+        if (denom <= 0.0) continue;
+        score += bm->idf[t] * (double)tf * (bm->k1 + 1.0) / denom;
+    }
+    hq_tok_list_free(&doc);
+    if (!isfinite(score)) score = 0.0;
+    hq_val_set_real(out, score);
+    return 0;
+}
+
 static int eval_func(HqEval *ctx, const HqExpr *e, HqVal *out) {
     const char *name = e->name != NULL ? e->name : "";
     if (strcasecmp(name, "__case") == 0) {
@@ -2524,7 +2996,85 @@ static int eval_func(HqEval *ctx, const HqExpr *e, HqVal *out) {
         }
     }
     int rc = 0;
-    if (strcasecmp(name, "NVL2") == 0) {
+    if (strcasecmp(name, "BM25") == 0) {
+        rc = eval_bm25(ctx, e, out);
+    } else if (strcasecmp(name, "SNIPPET") == 0 || strcasecmp(name, "HIGHLIGHT") == 0 ||
+        strcasecmp(name, "PHRASE_COUNT") == 0) {
+        rc = eval_phrase_display(ctx, e, args, out);
+    } else if (strcasecmp(name, "LEVENSHTEIN") == 0) {
+        if (e->arg_count != 2) {
+            snprintf(ctx->error, ctx->error_len, "LEVENSHTEIN expects two arguments"); rc = -1;
+        } else if (args[0].type == HQ_NULL || args[1].type == HQ_NULL) {
+            hq_val_set_null(out);
+        } else if (args[0].type != HQ_TEXT || args[1].type != HQ_TEXT) {
+            snprintf(ctx->error, ctx->error_len, "LEVENSHTEIN expects TEXT arguments"); rc = -1;
+        } else {
+            const unsigned char *ap = args[0].p, *bp = args[1].p;
+            size_t anlen = args[0].n, bnlen = args[1].n;
+            HoloTextAnalysis aa, ab;
+            memset(&aa, 0, sizeof(aa)); memset(&ab, 0, sizeof(ab));
+            int norm_ok = 1;
+            if (ctx->text_profile != 0) {
+                if (holo_text_analyze(args[0].p, args[0].n, (HoloTextProfile)ctx->text_profile,
+                                      &aa, ctx->error, ctx->error_len) != 0) norm_ok = 0;
+                else if (holo_text_analyze(args[1].p, args[1].n, (HoloTextProfile)ctx->text_profile,
+                                           &ab, ctx->error, ctx->error_len) != 0) norm_ok = 0;
+                if (norm_ok) { ap = aa.text; anlen = aa.length; bp = ab.text; bnlen = ab.length; }
+            }
+            uint32_t *a = NULL, *b = NULL; size_t na = 0, nb = 0;
+            if (!norm_ok) {
+                free(a); free(b); rc = -1;
+            } else if (hq_utf8_to_cps(ap, anlen, &a, &na, ctx->error, ctx->error_len) != 0 ||
+                hq_utf8_to_cps(bp, bnlen, &b, &nb, ctx->error, ctx->error_len) != 0) {
+                free(a); free(b); rc = -1;
+            } else if (na > 4096 || nb > 4096) {
+                free(a); free(b);
+                snprintf(ctx->error, ctx->error_len, "LEVENSHTEIN input exceeds length budget (4096 code points)");
+                rc = -1;
+            } else {
+                size_t steps = 0; int d = 0;
+                if (hq_levenshtein_cps(a, na, b, nb, -1, 4000000, &steps, &d,
+                                       ctx->error, ctx->error_len) != 0) rc = -1;
+                else hq_val_set_int(out, d);
+                free(a); free(b);
+            }
+            holo_text_analysis_free(&aa); holo_text_analysis_free(&ab);
+        }
+    } else if (strcasecmp(name, "FUZZY_DISTANCE") == 0) {
+        if (e->arg_count != 3) {
+            snprintf(ctx->error, ctx->error_len, "FUZZY_DISTANCE expects (column, query, threshold)"); rc = -1;
+        } else if (args[0].type == HQ_NULL || args[1].type == HQ_NULL || args[2].type == HQ_NULL) {
+            hq_val_set_null(out);
+        } else if (args[1].type != HQ_TEXT) {
+            snprintf(ctx->error, ctx->error_len, "FUZZY_DISTANCE query must be TEXT"); rc = -1;
+        } else if (args[0].type != HQ_TEXT) {
+            snprintf(ctx->error, ctx->error_len, "FUZZY_DISTANCE column value must be TEXT"); rc = -1;
+        } else {
+            long long g = 0;
+            if (!hq_val_to_int64(&args[2], &g) || g < 0 || g > 2) {
+                snprintf(ctx->error, ctx->error_len, "fuzzy threshold must be 0, 1 or 2"); rc = -1;
+            } else {
+                HqTokList doc, q;
+                if (hq_tokenize_fuzzy_terms(ctx->text_profile, ctx->token_provider, ctx->tradsimpl,
+                                            HQ_TOKEN_ROLE_DOC, args[0].p, args[0].n, &doc,
+                                            ctx->error, ctx->error_len) != 0) rc = -1;
+                else if (hq_tokenize_fuzzy_terms(ctx->text_profile, ctx->token_provider, ctx->tradsimpl,
+                                                 HQ_TOKEN_ROLE_QUERY, args[1].p, args[1].n, &q,
+                                                 ctx->error, ctx->error_len) != 0) {
+                    hq_tok_list_free(&doc); rc = -1;
+                } else if (q.count == 0) {
+                    hq_tok_list_free(&doc); hq_tok_list_free(&q); hq_val_set_null(out);
+                } else {
+                    int best = (int)g + 1;
+                    if (fuzzy_min_distance_tokens(&doc, &q, (int)g, &best,
+                                                  ctx->error, ctx->error_len) != 0) rc = -1;
+                    else if (best <= (int)g) hq_val_set_int(out, best);
+                    else hq_val_set_null(out);
+                    hq_tok_list_free(&doc); hq_tok_list_free(&q);
+                }
+            }
+        }
+    } else if (strcasecmp(name, "NVL2") == 0) {
         if (e->arg_count != 3) {
             snprintf(ctx->error, ctx->error_len, "NVL2 expects three arguments"); rc = -1;
         } else {
@@ -4596,9 +5146,24 @@ int hq_eval_expr(HqEval *ctx, const HqExpr *expr, HqVal *out) {
                 return -1;
             }
             gap = (size_t)g;
+        } else if (expr->match_mode == 4) {
+            if (expr->c == NULL || hq_eval_expr(ctx, expr->c, &gapv) != 0) {
+                hq_val_clear(&col); hq_val_clear(&qv);
+                return -1;
+            }
+            long long g = 0;
+            if (!hq_val_to_int64(&gapv, &g) || g < 0 || g > 2) {
+                snprintf(ctx->error, ctx->error_len, "fuzzy threshold must be 0, 1 or 2");
+                hq_val_clear(&gapv); hq_val_clear(&col); hq_val_clear(&qv);
+                return -1;
+            }
+            gap = (size_t)g;
         }
         HqTokList q;
-        if (hq_tokenize_bytes(qv.p, qv.n, &q) != 0) {
+    if ((expr->match_mode == 4 ? hq_tokenize_fuzzy_terms(ctx->text_profile, ctx->token_provider, ctx->tradsimpl, HQ_TOKEN_ROLE_QUERY,
+                        qv.p, qv.n, &q, NULL, 0)
+                               : hq_tokenize_env_ts(ctx->text_profile, ctx->token_provider, ctx->tradsimpl, HQ_TOKEN_ROLE_QUERY,
+                        qv.p, qv.n, &q, NULL, 0)) != 0) {
             snprintf(ctx->error, ctx->error_len, "out of memory tokenizing query");
             hq_val_clear(&gapv); hq_val_clear(&col); hq_val_clear(&qv);
             return -1;
@@ -4611,9 +5176,28 @@ int hq_eval_expr(HqEval *ctx, const HqExpr *expr, HqVal *out) {
         }
         if (col.type == HQ_NULL) {
             hq_val_set_null(out);
+        } else if (expr->match_mode == 4) {
+            HqTokList doc;
+            if (hq_tokenize_fuzzy_terms(ctx->text_profile, ctx->token_provider, ctx->tradsimpl,
+                                        HQ_TOKEN_ROLE_DOC, col.p, col.n, &doc,
+                                        ctx->error, ctx->error_len) != 0) {
+                hq_tok_list_free(&q);
+                hq_val_clear(&gapv); hq_val_clear(&col); hq_val_clear(&qv);
+                return -1;
+            }
+            int best = (int)gap + 1;
+            if (fuzzy_min_distance_tokens(&doc, &q, (int)gap, &best,
+                                          ctx->error, ctx->error_len) != 0) {
+                hq_tok_list_free(&doc); hq_tok_list_free(&q);
+                hq_val_clear(&gapv); hq_val_clear(&col); hq_val_clear(&qv);
+                return -1;
+            }
+            hq_tok_list_free(&doc);
+            hq_val_set_int(out, best <= (int)gap);
         } else {
             int hit = 0;
-            if (!match_tokens_text(&col, &q, expr->match_mode, gap, &hit)) {
+            if (match_tokens_text(&col, &q, expr->match_mode, gap, ctx->text_profile,
+                                  ctx->token_provider, ctx->tradsimpl, &hit) < 0) {
                 snprintf(ctx->error, ctx->error_len, "out of memory tokenizing value");
                 hq_tok_list_free(&q);
                 hq_val_clear(&gapv); hq_val_clear(&col); hq_val_clear(&qv);

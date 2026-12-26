@@ -1,0 +1,52 @@
+{
+ "analysis_config": {
+  "digest": "sha256:53722d57caf26cce9dc6437ffab87b92f05675cd47b8ac0d8fdda0ec815553c6",
+  "id": "holo.tokens.v1:manual-alpha",
+  "object": {
+   "casefold": "none",
+   "language": "zh-test",
+   "normalization": "none",
+   "segmentation": "alpha",
+   "tokenizer": "manual-fixture",
+   "unicode_version": "16.0.0",
+   "version": 1
+  }
+ },
+ "analysis_text": "南京市长江大桥",
+ "analysis_text_sha256": "111e99ccba69d48c013e1568923a1252511e770ebf0dc74436be7cecd14c2acd",
+ "contract": "holo.tokens.v1",
+ "diagnostics": [],
+ "original_sha256": "111e99ccba69d48c013e1568923a1252511e770ebf0dc74436be7cecd14c2acd",
+ "original_text": "南京市长江大桥",
+ "segments": [
+  {
+   "analysis_byte_end": 21,
+   "analysis_byte_start": 0,
+   "original_byte_end": 21,
+   "original_byte_start": 0,
+   "segment": 0,
+   "tokens": [
+    {
+     "analysis_byte_end": 9,
+     "analysis_byte_start": 0,
+     "category": "word",
+     "mapping": "exact",
+     "original_byte_end": 9,
+     "original_byte_start": 0,
+     "position": 0,
+     "segment": 0
+    },
+    {
+     "analysis_byte_end": 21,
+     "analysis_byte_start": 9,
+     "category": "word",
+     "mapping": "exact",
+     "original_byte_end": 21,
+     "original_byte_start": 9,
+     "position": 2,
+     "segment": 0
+    }
+   ]
+  }
+ ]
+}

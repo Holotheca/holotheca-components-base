@@ -3,6 +3,7 @@
  * delimited text (CSV/TSV) sources. */
 #include "query_internal.h"
 #include "holo/sha256.h"
+#include "holo/io.h"
 #include "holo/table.h"
 
 #include <ctype.h>
@@ -635,7 +636,7 @@ static void hq_csv_table_destroy(HqTable *table) {
 
 static int csv_hash_file(const char *path, char hex[65], uint64_t *size_out,
                          char *error, size_t error_len) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = holo_fopen(path, "rb");
     if (f == NULL) {
         snprintf(error, error_len, "cannot open delimited source for identity digest");
         return -1;

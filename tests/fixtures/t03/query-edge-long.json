@@ -1,0 +1,42 @@
+{
+ "analysis_config": {
+  "digest": "sha256:8aa97e89dc7fe0d1f7f66894a3ee96a4caba50f7f1537fd4986ab8d3942ad587",
+  "id": "holo.tokens.v1:manual-edge",
+  "object": {
+   "casefold": "none",
+   "language": "zh-test",
+   "normalization": "none",
+   "segmentation": "edge",
+   "tokenizer": "manual-fixture",
+   "unicode_version": "16.0.0",
+   "version": 1
+  }
+ },
+ "analysis_text": "超长词测试超长词测试",
+ "analysis_text_sha256": "7eac808da677d9276b75646442a6dc77b83647d8e55249716df65f62dac8f316",
+ "contract": "holo.tokens.v1",
+ "diagnostics": [],
+ "original_sha256": "7eac808da677d9276b75646442a6dc77b83647d8e55249716df65f62dac8f316",
+ "original_text": "超长词测试超长词测试",
+ "segments": [
+  {
+   "analysis_byte_end": 30,
+   "analysis_byte_start": 0,
+   "original_byte_end": 30,
+   "original_byte_start": 0,
+   "segment": 0,
+   "tokens": [
+    {
+     "analysis_byte_end": 30,
+     "analysis_byte_start": 0,
+     "category": "word",
+     "mapping": "exact",
+     "original_byte_end": 30,
+     "original_byte_start": 0,
+     "position": 0,
+     "segment": 0
+    }
+   ]
+  }
+ ]
+}

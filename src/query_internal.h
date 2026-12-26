@@ -71,6 +71,10 @@ typedef struct HqTok {
     unsigned char len;
     size_t offset;
     size_t full_len;
+    /* Full token value for profiles nfc/compat (owned); NULL for the legacy
+     * htxt1 prefix comparison where bytes[0..len) is compared instead. */
+    unsigned char *value;
+    size_t value_len;
 } HqTok;
 
 typedef struct HqTokList {
@@ -80,7 +84,159 @@ typedef struct HqTokList {
 } HqTokList;
 
 int hq_tokenize_bytes(const unsigned char *text, size_t len, HqTokList *out);
+/* Profile-aware tokenizer: profile 0 keeps legacy hq_tokenize_bytes;
+ * profiles 1 (nfc) and 2 (compat) use holo_text_analyze + unicode-words-v1
+ * and return full-token values plus original-byte offsets. */
+int hq_tokenize_profile(int profile, const unsigned char *text, size_t len,
+                        HqTokList *out, char *error, size_t error_len);
 void hq_tok_list_free(HqTokList *list);
+
+/* ---- T03 generic injected-token contract (query-side internal only) ----- */
+
+typedef enum HqTokenCategory {
+    HQ_TCAT_WORD = 1,
+    HQ_TCAT_NUMBER,
+    HQ_TCAT_MIXED,
+    HQ_TCAT_WHITESPACE,
+    HQ_TCAT_PUNCT,
+    HQ_TCAT_SYMBOL,
+    HQ_TCAT_EMOJI,
+    HQ_TCAT_OTHER
+} HqTokenCategory;
+
+#define HQ_TOKEN_ROLE_DOC 0
+#define HQ_TOKEN_ROLE_QUERY 1
+
+typedef struct HqTokenInput {
+    int segment;
+    size_t position;          /* raw position, resets to 0 per segment */
+    size_t analysis_start, analysis_end;
+    size_t original_start, original_end;
+    HqTokenCategory category;
+    int exact;                /* 1 exact mapping, 0 enclosing */
+} HqTokenInput;
+
+typedef struct HqTokenSegmentInput {
+    int segment;
+    size_t original_start, original_end;
+    size_t analysis_start, analysis_end;
+} HqTokenSegmentInput;
+
+typedef struct HqTokenDocumentInput {
+    const unsigned char *original;
+    size_t original_len;
+    const unsigned char *analysis;
+    size_t analysis_len;
+    const char *config_id;
+    const char *config_digest;
+    const HqTokenSegmentInput *segments;
+    size_t segment_count;
+    const HqTokenInput *tokens;
+    size_t token_count;
+} HqTokenDocumentInput;
+
+/* One retrieval-view token produced by a provider (pointers owned by provider
+ * until release_tokens). */
+typedef struct HqRetrievalTokenInput {
+    const unsigned char *text;
+    size_t text_len;
+    size_t original_start, original_end;
+} HqRetrievalTokenInput;
+
+typedef struct HqTokenProvider {
+    void *ctx;
+    const char *config_id;
+    const char *config_digest;
+    int (*tokenize)(void *ctx, int role, const unsigned char *text, size_t len,
+                    HqRetrievalTokenInput **out, size_t *count,
+                    char *error, size_t error_len);
+    void (*release_tokens)(void *ctx, HqRetrievalTokenInput *tokens, size_t count);
+} HqTokenProvider;
+
+/* Validate a complete holo.tokens.v1 document (segments, raw token stream,
+ * UTF-8 boundaries, contiguous coverage, config identity) and build its
+ * retrieval view (whitespace/punct filtered, positions dense).  Any error
+ * rejects the whole input; no partial view is returned. */
+int hq_tokens_validate(const HqTokenDocumentInput *in,
+                       HqRetrievalTokenInput **view_out, size_t *view_count,
+                       char *error, size_t error_len);
+void hq_tokens_free_view(HqRetrievalTokenInput *view);
+
+/* ---- T05 fuzzy/edit-distance helpers ------------------------------------ */
+int hq_utf8_to_cps(const unsigned char *s, size_t len, uint32_t **out,
+                   size_t *count, char *error, size_t error_len);
+int hq_levenshtein_cps(const uint32_t *a, size_t na, const uint32_t *b, size_t nb,
+                       int threshold, size_t step_budget, size_t *steps_out,
+                       int *dist_out, char *error, size_t error_len);
+
+/* ---- T04 traditional/simplified transform (dictionary-driven) ----------- */
+
+typedef struct HqTradSimp HqTradSimp;
+
+typedef struct HqTradSimpMap {
+    size_t out_start, out_end;
+    size_t orig_start, orig_end;
+    char rule_id[32];
+    int changed;
+} HqTradSimpMap;
+
+typedef struct HqTradSimpHit {
+    size_t orig_start, orig_end;
+    const char *source;
+    const char *target;
+    char rule_id[32];
+    int changed;
+} HqTradSimpHit;
+
+HqTradSimp *hq_tradsimpl_load(const char *path, char *error, size_t error_len);
+void hq_tradsimpl_free(HqTradSimp *ts);
+const char *hq_tradsimpl_digest(const HqTradSimp *ts);
+const char *hq_tradsimpl_config_json(const HqTradSimp *ts);
+int hq_tradsimpl_transform(const HqTradSimp *ts, const unsigned char *text,
+                           size_t len, unsigned char **out_text, size_t *out_len,
+                           HqTradSimpMap **out_map, size_t *out_map_count,
+                           HqTradSimpHit **out_hits, size_t *out_hit_count,
+                           char *error, size_t error_len);
+
+/* Tokenize with either an injected provider, a T02 analysis profile, or the
+ * legacy profile-0 htxt1 path.  Implemented in query_eval.c. */
+int hq_tokenize_env(int profile, const HqTokenProvider *provider, int role,
+                    const unsigned char *text, size_t len, HqTokList *out,
+                    char *error, size_t error_len);
+int hq_tokenize_fuzzy_terms(int profile, const HqTokenProvider *provider,
+                               const HqTradSimp *ts, int role,
+                               const unsigned char *text, size_t len,
+                               HqTokList *out, char *error, size_t error_len);
+int hq_tokenize_env_ts(int profile, const HqTokenProvider *provider,
+                       const HqTradSimp *ts, int role,
+                       const unsigned char *text, size_t len, HqTokList *out,
+                       char *error, size_t error_len);
+
+/* Corpus-level BM25 statistics for one single-table TEXT column and query.
+ * Computed by the executor over the complete fixed column before WHERE,
+ * LIMIT or offset; never a row-local scalar.  The legacy htxt1 tokenizer is
+ * the analysis used by the T01 fixed contract. */
+typedef struct HqBm25 {
+    int active;
+    size_t table_index;
+    size_t column_index;
+    int output_index;
+    size_t N;
+    size_t total_doc_len;
+    double avgdl;
+    double k1;
+    double b;
+    HqTok *terms;       /* distinct query tokens (htxt1, first 15 bytes) */
+    size_t *df;         /* documents containing the term */
+    double *idf;        /* precomputed ln(1+(N-df+0.5)/(df+0.5)) */
+    size_t term_count;
+    size_t term_cap;
+    size_t elapsed_ms;
+    int cache_hit;
+    int force_empty;    /* N==0 or avgdl==0: the result set is empty */
+    const unsigned char *query;
+    size_t query_len;
+} HqBm25;
 
 /* ---- AST --------------------------------------------------------------- */
 
@@ -342,6 +498,10 @@ typedef struct HqEval {
     const int *grp_map;    /* flat column -> snapshot index, or -1 */
     const HqAggState *grp_aggs;
     uint64_t *next_row;    /* optional per-table row indices for evidence */
+    const HqBm25 *bm25;    /* T01 corpus statistics when active */
+    int text_profile;      /* 0 original/htxt1, 1 nfc, 2 compat */
+    const HqTokenProvider *token_provider; /* T03 injected tokens (NULL = none) */
+    const HqTradSimp *tradsimpl; /* T04 dictionary transform (NULL = off) */
     char *error;
     size_t error_len;
 } HqEval;
@@ -364,8 +524,16 @@ typedef struct HqRange {
 /* Locate token/phrase/near spans in a TEXT value using hq_tokenize_bytes.
  * Returns 0 success (count may be capped by `cap`), -1 on allocation error. */
 int hq_match_ranges(const HqVal *value, const unsigned char *query,
-                    size_t query_len, int mode, size_t gap, HqRange *out,
-                    size_t cap, size_t *count);
+                    size_t query_len, int mode, size_t gap, int profile,
+                    const HqTokenProvider *provider, const HqTradSimp *ts,
+                    HqRange *out, size_t cap, size_t *count);
+/* Count every match without materialising ranges.  For mode 0/3 this counts
+ * distinct query terms present (matching hq_match_ranges); mode 1 counts all
+ * overlapping phrases; mode 2 counts NEAR windows. */
+int hq_match_range_total(const HqVal *value, const unsigned char *query,
+                         size_t query_len, int mode, size_t gap, int profile,
+                         const HqTokenProvider *provider, const HqTradSimp *ts,
+                         size_t *total);
 
 /* ---- external merge sort for materialized ORDER BY rows ---------------- */
 #define HQ_DEFAULT_SORT_MEMORY_BYTES (64u * 1024u * 1024u)
@@ -478,5 +646,15 @@ int hq_bundle_text_search(const HoloBundle *bundle,
                           const char *query, int mode, size_t gap,
                           size_t **rows_out, size_t *count_out,
                           char *error, size_t error_len);
+
+/* T03: open a query with an optional injected-token provider.  provider==NULL
+ * and require_word_tokens!=0 is an explicit capability error (never a silent
+ * fallback to the by-character path). */
+HoloQueryCursor *hq_query_open_with_tokens(HoloQueryCatalog *catalog,
+                                           const char *sql,
+                                           const HoloQueryOptions *options,
+                                           const HqTokenProvider *provider,
+                                           int require_word_tokens,
+                                           char *error, size_t error_len);
 
 #endif /* HOLO_QUERY_INTERNAL_H */

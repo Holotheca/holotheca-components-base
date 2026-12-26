@@ -1,0 +1,12 @@
+# holo.synonyms.v1 sample table (T07 fixture, not an approved real dictionary)
+# source<TAB>target<TAB>direction<TAB>domain<TAB>weight<TAB>rule_id<TAB>origin
+计算机	电脑	both	*	1.0	SY-EQ-001	builtin-sample
+计算机	电脑	both	commercial	0.5	SY-COM-001	builtin-sample
+计算机	电脑	both	*	0.9	SY-EQ-002	builtin-sample
+计算机	微机	forward	*	0.6	SY-ALT-001	builtin-sample
+轿车	汽车	forward	vehicle	0.8	SY-VEH-001	builtin-sample
+汽车	轿车	forward	vehicle	0.7	SY-VEH-002	builtin-sample
+自己	自己	forward	*	1.0	SY-SELF	builtin-sample
+甲	乙	forward	*	1.0	SY-CYCLE-1	builtin-sample
+乙	甲	forward	*	1.0	SY-CYCLE-2	builtin-sample
+人工智能	AI	forward	*	0.9	SY-PHRASE-001	builtin-sample

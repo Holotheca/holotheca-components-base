@@ -590,8 +590,10 @@ static HqExpr *parse_primary(Parser *p) {
                      ci_equal_n(name, strlen(name), "JSON_GROUP_ARRAY") ||
                      ci_equal_n(name, strlen(name), "JSON_GROUP_OBJECT");
         int is_match = ci_equal_n(name, strlen(name), "MATCH") ||
+                       ci_equal_n(name, strlen(name), "MATCH_ANY") ||
                        ci_equal_n(name, strlen(name), "PHRASE") ||
-                       ci_equal_n(name, strlen(name), "NEAR");
+                       ci_equal_n(name, strlen(name), "NEAR") ||
+                       ci_equal_n(name, strlen(name), "MATCH_FUZZY");
         if (advance(p) != 0) return NULL;
         int distinct = 0, is_star = 0;
         if (tok_kw(&p->tok, "DISTINCT")) {
@@ -622,12 +624,14 @@ static HqExpr *parse_primary(Parser *p) {
             }
             if (is_match) {
                 int mode = ci_equal_n(name, strlen(name), "MATCH") ? 0 :
-                           ci_equal_n(name, strlen(name), "PHRASE") ? 1 : 2;
+                           ci_equal_n(name, strlen(name), "MATCH_ANY") ? 3 :
+                           ci_equal_n(name, strlen(name), "PHRASE") ? 1 :
+                           ci_equal_n(name, strlen(name), "MATCH_FUZZY") ? 4 : 2;
                 HqExpr *e = new_expr(p, HQE_MATCH);
                 if (e == NULL) return NULL;
                 e->match_mode = mode;
                 if (nargs == 2) { e->a = args[0]; e->b = args[1]; }
-                else if (nargs == 3 && mode == 2) { e->a = args[0]; e->b = args[1]; e->c = args[2]; }
+                else if (nargs == 3 && (mode == 2 || mode == 4)) { e->a = args[0]; e->b = args[1]; e->c = args[2]; }
                 else { perr(p, "MATCH/PHRASE expect (column, query); NEAR expects (column, query, k)"); return NULL; }
                 return e;
             }

@@ -99,6 +99,18 @@ pub fn build(b: *std.Build) void {
     const index_reader_tests = cTest(b, target, optimize, inputs, zig_objects.items, "test_index_reader.c", "index-reader-tests");
     const index_merge_tests = cTest(b, target, optimize, inputs, zig_objects.items, "test_index_merge.c", "index-merge-tests");
     const index_mount_tests = cTest(b, target, optimize, inputs, zig_objects.items, "test_index_mount.c", "index-mount-tests");
+    // T02: Unicode text analysis (NFC / NFKC + casefold + NFC / mapping)
+    const text_analysis_tests = cTest(b, target, optimize, inputs, zig_objects.items, "test_text_analysis.c", "text-analysis-tests");
+    // T03: test-only injected-token fixture host (never part of the production CLI)
+    const t03_token_host = cTest(b, target, optimize, inputs, zig_objects.items, "t03_token_host.c", "t03-token-host");
+    const t03_host_install = b.addInstallArtifact(t03_token_host, .{});
+    const t03_host_step = b.step("t03-host", "Build the T03 test-only injected-token host");
+    t03_host_step.dependOn(&t03_host_install.step);
+    // T04: test-only transform detail host (original/equiv/rule/range output)
+    const t04_transform_host = cTest(b, target, optimize, inputs, zig_objects.items, "t04_transform_host.c", "t04-transform-host");
+    const t04_host_install = b.addInstallArtifact(t04_transform_host, .{});
+    const t04_host_step = b.step("t04-host", "Build the T04 test-only transform detail host");
+    t04_host_step.dependOn(&t04_host_install.step);
 
     const run_json = b.addRunArtifact(json_tests);
     const run_sha = b.addRunArtifact(sha_tests);
@@ -131,6 +143,7 @@ pub fn build(b: *std.Build) void {
     const run_index_reader = b.addRunArtifact(index_reader_tests);
     const run_index_merge = b.addRunArtifact(index_merge_tests);
     const run_index_mount = b.addRunArtifact(index_mount_tests);
+    const run_text_analysis = b.addRunArtifact(text_analysis_tests);
 
     // Zig-level RFC 8032 vectors (the C test covers the exported ABI).
     const ed_zig_tests = b.addTest(.{
@@ -182,6 +195,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_index_reader.step);
     test_step.dependOn(&run_index_merge.step);
     test_step.dependOn(&run_index_mount.step);
+    test_step.dependOn(&run_text_analysis.step);
     test_step.dependOn(&run_ed_zig.step);
 
     // The manifest reader itself is tested from the same `zig build test`

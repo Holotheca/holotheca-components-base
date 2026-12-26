@@ -1,0 +1,42 @@
+{
+ "analysis_config": {
+  "digest": "sha256:53722d57caf26cce9dc6437ffab87b92f05675cd47b8ac0d8fdda0ec815553c6",
+  "id": "holo.tokens.v1:manual-alpha",
+  "object": {
+   "casefold": "none",
+   "language": "zh-test",
+   "normalization": "none",
+   "segmentation": "alpha",
+   "tokenizer": "manual-fixture",
+   "unicode_version": "16.0.0",
+   "version": 1
+  }
+ },
+ "analysis_text": "市长",
+ "analysis_text_sha256": "39a16bcf2eb33dc3c423ba7fb2c94f38b4a73365455cb9d7a5420b98af2a9db0",
+ "contract": "holo.tokens.v1",
+ "diagnostics": [],
+ "original_sha256": "39a16bcf2eb33dc3c423ba7fb2c94f38b4a73365455cb9d7a5420b98af2a9db0",
+ "original_text": "市长",
+ "segments": [
+  {
+   "analysis_byte_end": 6,
+   "analysis_byte_start": 0,
+   "original_byte_end": 6,
+   "original_byte_start": 0,
+   "segment": 0,
+   "tokens": [
+    {
+     "analysis_byte_end": 6,
+     "analysis_byte_start": 0,
+     "category": "word",
+     "mapping": "exact",
+     "original_byte_end": 6,
+     "original_byte_start": 0,
+     "position": 0,
+     "segment": 0
+    }
+   ]
+  }
+ ]
+}
