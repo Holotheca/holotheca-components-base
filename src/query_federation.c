@@ -231,6 +231,7 @@ static int fail(Ctx *c, const char *msg) {
  * SHA-256 trailer).  Corrupt/partial files are misses and are recomputed. */
 typedef struct T06Tok { uint32_t off, len; } T06Tok;
 typedef struct T06Doc {
+    uint64_t source_row; /* Cursor position before NULL/non-text rows are skipped. */
     char *key_json;
     char *text;
     size_t text_len;
@@ -240,7 +241,7 @@ typedef struct T06Doc {
     size_t tok_data_len;
 } T06Doc;
 typedef struct T06Docs { T06Doc *v; size_t n, cap; } T06Docs;
-static const unsigned char T06_MAGIC[8] = {'H','T','0','6','R','0','0','1'};
+static const unsigned char T06_MAGIC[8] = {'H','T','0','6','R','0','0','2'};
 
 static void t06_docs_free(T06Docs *d) {
     if (!d) return;
@@ -291,7 +292,7 @@ static int t06_docs_push(T06Docs *d, T06Doc *doc) {
     return 0;
 }
 static int t06_identity_buf(Buf *id, const Src *s, int profile, const char *ts_digest) {
-    return buf_printf(id, "holo.t06.source.cache.v2\nprofile=%d\ntransform=%s\npackage=%s\ncatalog=%s\ncontent_sha256=%s\nfile_size=%lld\ntable=%s\ncolumn=%s\nkey=%s\n",
+    return buf_printf(id, "holo.t06.source.cache.v3\nprofile=%d\ntransform=%s\npackage=%s\ncatalog=%s\ncontent_sha256=%s\nfile_size=%lld\ntable=%s\ncolumn=%s\nkey=%s\n",
                       profile, ts_digest ? ts_digest : "none", s->package, s->catalog_sha, s->content_sha, s->file_size,
                       s->table, s->column, s->key);
 }
@@ -313,6 +314,7 @@ static int t06_cache_save(const char *path, const Buf *identity, const T06Docs *
     if (!bad && buf_addn(&b, (const char *)&v, 4) != 0) bad = 1;
     for (size_t i = 0; i < docs->n && !bad; i++) {
         const T06Doc *d = &docs->v[i];
+        if (buf_addn(&b, (const char *)&d->source_row, sizeof(d->source_row)) != 0) { bad = 1; break; }
         v = (uint32_t)strlen(d->key_json);
         if (buf_addn(&b, (const char *)&v, 4) != 0 || buf_addn(&b, d->key_json, v) != 0) { bad = 1; break; }
         v = (uint32_t)d->text_len;
@@ -362,6 +364,10 @@ static int t06_cache_load(const char *path, const Buf *identity, T06Docs *docs) 
     docs->v = NULL; docs->n = docs->cap = 0;
     for (uint32_t i = 0; i < count; i++) {
         T06Doc d; memset(&d, 0, sizeof(d));
+        if (limit - off < sizeof(d.source_row)) goto done;
+        memcpy(&d.source_row, raw + off, sizeof(d.source_row));
+        off += sizeof(d.source_row);
+        if (i && d.source_row <= docs->v[i - 1].source_row) goto done;
         uint32_t kl = 0, tl = 0, tc = 0;
         T06_GET32(kl);
         if (kl == 0 || off + kl > limit) goto doc_done;
@@ -490,7 +496,7 @@ static int t06_emit_docs(Ctx *ctx, const T06Docs *docs, Src *s, int si,
             if (ctx->status == 0) {
                 Row *r = &(*rows)[(*nrows)++];
                 memset(r, 0, sizeof(*r));
-                r->src = s; r->src_index = si; r->row_index = (uint64_t)i;
+                r->src = s; r->src_index = si; r->row_index = d->source_row;
                 r->key_json = dup_n(d->key_json, strlen(d->key_json));
                 r->text = dup_n(d->text, d->text_len); r->text_len = d->text_len;
                 if (!r->key_json || !r->text) {
@@ -678,7 +684,7 @@ static int sources_search_impl(const char *manifest_path, const char *query,
     /* v2 binds the canonical integer-key ordering contract.  Tokens minted
      * before that ordering change must be refused rather than resumed against
      * a different result sequence. */
-    buf_add(&snap, "holo.sources.snapshot.v4\nordering=canonical-integer-key-v1\n");
+    buf_add(&snap, "holo.sources.snapshot.v5\nordering=canonical-integer-key-v1\n");
     for (size_t i = 0; i < nsrc; i++) if (src[i].ok) {
         buf_printf(&snap, "src\t%s\t%s\t%s\t%s\t%lld\t%s\t%s\t%s\t%s\n", src[i].repo, src[i].package,
                    src[i].catalog_sha, src[i].content_sha, src[i].file_size, src[i].table, src[i].column, src[i].key, src[i].path);
@@ -783,6 +789,7 @@ static int sources_search_impl(const char *manifest_path, const char *query,
                         ctx.status = fail(&ctx, "out of memory caching source row"); break;
                     }
                     hq_tok_list_free(&doc);
+                    cd.source_row = ridx;
                     if (t06_docs_push(&cdocs, &cd) != 0) {
                         free(cd.key_json); free(cd.text); free(cd.toks); free(cd.tok_data);
                         free(key_json); holo_json_free(rj);

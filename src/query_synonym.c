@@ -13,10 +13,11 @@
 
 typedef struct SynRule { char *source,*target,*direction,*domain,*rule_id,*origin; double weight; } SynRule;
 typedef struct SynDict { SynRule *r; size_t n, cap; char digest[72]; } SynDict;
-typedef struct Alt { unsigned char *term; size_t len; double weight; char rules[512]; } Alt;
+typedef struct RuleIds { const char **ids; size_t count, cap; } RuleIds;
+typedef struct Alt { unsigned char *term; size_t len; double weight; RuleIds rules; } Alt;
 typedef struct Group { unsigned char *orig; size_t olen; Alt *a; size_t an, acap; } Group;
 typedef struct SBuf { char *p; size_t len, cap; } SBuf;
-typedef struct SRow { char *text; size_t len; } SRow;
+typedef struct SRow { uint64_t source_row; char *text; size_t len; } SRow;
 
 static int sb_grow(SBuf *b, size_t need) {
     if (b->len + need + 1 <= b->cap) return 0;
@@ -180,30 +181,52 @@ static int load_dict(const char *path, SynDict *d, char *err, size_t errlen) {
 }
 static void free_dict(SynDict *d) { for (size_t i=0;i<d->n;i++){free(d->r[i].source);free(d->r[i].target);free(d->r[i].direction);free(d->r[i].domain);free(d->r[i].rule_id);free(d->r[i].origin);} free(d->r); }
 
-/* Compare complete IDs in the comma-separated attribution list (R1 != R10). */
-static int syn_has_rule_id(const char *ids, const char *id) {
-    const size_t len = strlen(id);
-    while (*ids) {
-        const size_t n = strcspn(ids, ",");
-        if (n == len && memcmp(ids, id, len) == 0) return 1;
-        if (!ids[n]) break;
-        ids += n + 1;
+/* Borrow dictionary IDs until the results have been serialized. An empty
+ * list denotes the original term. No ID doubles as a delimiter or sentinel. */
+static int add_rule_id(RuleIds *r, const char *id, char *err, size_t errlen) {
+    if (!id) return 0;
+    for (size_t i = 0; i < r->count; i++)
+        if (strcmp(r->ids[i], id) == 0) return 0;
+    if (r->count == r->cap) {
+        size_t cap = r->cap ? r->cap * 2 : 4;
+        const char **ids = realloc(r->ids, cap * sizeof(*ids));
+        if (!ids) { snprintf(err, errlen, "out of memory collecting synonym IDs"); return -1; }
+        r->ids = ids;
+        r->cap = cap;
     }
+    r->ids[r->count++] = id;
     return 0;
+}
+
+static void emit_rule_ids(SBuf *out, const RuleIds *r) {
+    for (size_t i = 0; i < r->count; i++) {
+        if (i) sb_add(out, ",");
+        sb_json(out, r->ids[i], strlen(r->ids[i]));
+    }
+}
+
+static void free_phrases(char **terms, double *weights, RuleIds *rules, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (terms) free(terms[i]);
+        if (rules) free(rules[i].ids);
+    }
+    free(terms);
+    free(weights);
+    free(rules);
 }
 
 static int group_add(Group *g, const unsigned char *term, size_t len, double weight, const char *rid, char *err, size_t errlen, size_t max_per) {
     for (size_t i = 0; i < g->an; i++) if (g->a[i].len == len && memcmp(g->a[i].term, term, len) == 0) {
         if (weight > g->a[i].weight) g->a[i].weight = weight;
-        if (strlen(g->a[i].rules) + strlen(rid) + 2 < sizeof(g->a[i].rules)) { if (g->a[i].rules[0]) strcat(g->a[i].rules, ","); strcat(g->a[i].rules, rid); }
-        return 0;
+        return add_rule_id(&g->a[i].rules, rid, err, errlen);
     }
     if (g->an >= max_per) { snprintf(err, errlen, "synonym expansion limit exceeded for original term (max %lu alternatives)", (unsigned long)max_per); return -1; }
     if (g->an == g->acap) { size_t nc = g->acap ? g->acap*2 : 4; Alt *na=(Alt*)realloc(g->a,nc*sizeof(Alt)); if(!na){snprintf(err,errlen,"out of memory expanding synonyms");return -1;} g->a=na; g->acap=nc; }
-    Alt *a = &g->a[g->an++]; memset(a,0,sizeof(*a)); a->term = (unsigned char *)dup_n((const char *)term, len); a->len = len; a->weight = weight; snprintf(a->rules, sizeof(a->rules), "%s", rid);
-    return 0;
+    Alt *a = &g->a[g->an++]; memset(a,0,sizeof(*a)); a->term = (unsigned char *)dup_n((const char *)term, len); a->len = len; a->weight = weight;
+    if (!a->term) { snprintf(err, errlen, "out of memory expanding synonyms"); return -1; }
+    return add_rule_id(&a->rules, rid, err, errlen);
 }
-static void free_groups(Group *g, size_t n) { for (size_t i=0;i<n;i++){free(g[i].orig); for(size_t k=0;k<g[i].an;k++) free(g[i].a[k].term); free(g[i].a);} free(g); }
+static void free_groups(Group *g, size_t n) { for (size_t i=0;i<n;i++){free(g[i].orig); for(size_t k=0;k<g[i].an;k++) { free(g[i].a[k].term); free(g[i].a[k].rules.ids); } free(g[i].a);} free(g); }
 static int tok_text(const HqTok *t, const unsigned char **p, size_t *n) { if (t->value) { *p=t->value; *n=t->value_len; } else { *p=(const unsigned char *)t->bytes; *n=t->len; } return 0; }
 
 int holo_synonyms_search_json(const char *bundle_path, const char *table, const char *column,
@@ -237,7 +260,7 @@ int holo_synonyms_search_json(const char *bundle_path, const char *table, const 
     HqTokList qt;
     if (hq_tokenize_env_ts(profile, NULL, NULL, HQ_TOKEN_ROLE_QUERY, (const unsigned char *)query, strlen(query), &qt, error, error_len) != 0) { free_dict(&dict); return -1; }
     if (qt.count == 0) { hq_tok_list_free(&qt); free_dict(&dict); snprintf(error,error_len,"full-text query has no tokens"); return -1; }
-    size_t ngroups = 0; Group *groups = NULL; char **phrase_terms = NULL; double *phrase_weights = NULL; char (*phrase_rules)[512] = NULL; size_t nphrase = 0;
+    size_t ngroups = 0; Group *groups = NULL; char **phrase_terms = NULL; double *phrase_weights = NULL; RuleIds *phrase_rules = NULL; size_t nphrase = 0;
     size_t total_alt = 0;
     if (phrase_src != NULL) {
         /* collect all active rules with the same source into alternatives */
@@ -247,26 +270,31 @@ int holo_synonyms_search_json(const char *bundle_path, const char *table, const 
         }
         nphrase++; /* slot for the original exact query term */
         if (nphrase == 0) { hq_tok_list_free(&qt); free_dict(&dict); snprintf(error,error_len,"no active synonym rule for phrase"); return -1; }
-        phrase_terms = (char **)calloc(nphrase, sizeof(char *)); phrase_weights = (double *)calloc(nphrase, sizeof(double)); phrase_rules = malloc(nphrase * 512);
-        size_t k = 0; phrase_terms[k] = dup_n(query, strlen(query)); phrase_weights[k] = 1.0; snprintf(phrase_rules[k], 512, "%s", "__exact__"); k++;
+        phrase_terms = calloc(nphrase, sizeof(*phrase_terms));
+        phrase_weights = calloc(nphrase, sizeof(*phrase_weights));
+        phrase_rules = calloc(nphrase, sizeof(*phrase_rules));
+        if (!phrase_terms || !phrase_weights || !phrase_rules) goto phrase_oom;
+        size_t k = 1;
+        phrase_terms[0] = dup_n(query, strlen(query));
+        if (!phrase_terms[0]) goto phrase_oom;
+        phrase_weights[0] = 1.0;
         for (size_t i = 0; i < dict.n && k < nphrase; i++) { const SynRule *r = &dict.r[i]; int src_eq=syn_norm_equal(profile,r->source,strlen(r->source),query,strlen(query)); int act = src_eq || (strcmp(r->direction, "both") == 0 && syn_norm_equal(profile,r->target,strlen(r->target),query,strlen(query))); if (!act) continue; if (strcmp(r->domain,"*") != 0 && strcmp(r->domain,domain) != 0) continue;
             const char *alt = src_eq ? r->target : r->source;
             if (syn_norm_equal(profile,alt,strlen(alt),query,strlen(query))) continue;
             int dup = 0; size_t dupz = 0; for (size_t z = 0; z < k; z++) if (syn_norm_equal(profile,phrase_terms[z],strlen(phrase_terms[z]),alt,strlen(alt))) { dup = 1; dupz = z; break; }
             if (dup) {
                 if (r->weight > phrase_weights[dupz]) phrase_weights[dupz] = r->weight;
-                if (!syn_has_rule_id(phrase_rules[dupz], r->rule_id) &&
-                    strlen(phrase_rules[dupz]) + strlen(r->rule_id) + 2 <= sizeof(phrase_rules[dupz])) {
-                    strcat(phrase_rules[dupz], ","); strcat(phrase_rules[dupz], r->rule_id);
-                }
+                if (add_rule_id(&phrase_rules[dupz], r->rule_id, error, error_len)) goto phrase_oom;
                 continue;
             }
-            phrase_terms[k] = dup_n(alt, strlen(alt)); phrase_weights[k] = r->weight; snprintf(phrase_rules[k], 512, "%s", r->rule_id); k++;
+            phrase_terms[k] = dup_n(alt, strlen(alt));
+            phrase_weights[k] = r->weight;
+            if (!phrase_terms[k] || add_rule_id(&phrase_rules[k], r->rule_id, error, error_len)) goto phrase_oom;
+            k++;
         }
         nphrase = k;
         if ((int)nphrase > max_per_term || (int)nphrase > max_total) {
-            for (size_t i = 0; i < nphrase; i++) free(phrase_terms[i]);
-            free(phrase_terms); free(phrase_weights); free(phrase_rules);
+            free_phrases(phrase_terms, phrase_weights, phrase_rules, nphrase);
             hq_tok_list_free(&qt); free_dict(&dict);
             snprintf(error, error_len, "synonym expansion limit exceeded for phrase (max %d alternatives per query)", max_total < max_per_term ? max_total : max_per_term);
             return -1;
@@ -280,7 +308,7 @@ int holo_synonyms_search_json(const char *bundle_path, const char *table, const 
             Group *ng = (Group *)realloc(groups, (ngroups + 1) * sizeof(Group)); if (!ng) { free_groups(groups, ngroups); hq_tok_list_free(&qt); free_dict(&dict); snprintf(error,error_len,"out of memory"); return -1; }
             groups = ng; Group *g = &groups[ngroups++]; memset(g, 0, sizeof(*g)); g->orig = (unsigned char *)dup_n((const char *)tp, tn); g->olen = tn;
             if (ngroups > max_total) { free_groups(groups, ngroups); hq_tok_list_free(&qt); free_dict(&dict); snprintf(error,error_len,"synonym expansion limit exceeded (max %d original terms per query)", max_total); return -1; }
-            if (group_add(g, tp, tn, 1.0, "__exact__", error, error_len, max_per_term) != 0) { free_groups(groups, ngroups); hq_tok_list_free(&qt); free_dict(&dict); return -1; }
+            if (group_add(g, tp, tn, 1.0, NULL, error, error_len, max_per_term) != 0) { free_groups(groups, ngroups); hq_tok_list_free(&qt); free_dict(&dict); return -1; }
             total_alt++;
         }
         /* one-layer alternatives from rules */
@@ -297,8 +325,9 @@ int holo_synonyms_search_json(const char *bundle_path, const char *table, const 
                 if (syn_norm_equal(profile,alt_src,strlen(alt_src),alt_tgt,strlen(alt_tgt))) continue; /* self-reference dropped */
                 int is_orig = 0; for (size_t gi2 = 0; gi2 < ngroups; gi2++) if (syn_norm_equal(profile,alt_tgt,strlen(alt_tgt),(const char*)groups[gi2].orig,groups[gi2].olen)) { is_orig = 1; break; }
                 if (is_orig) continue; /* avoids duplicate/cyclic groups from original terms */
+                size_t before = g->an;
                 if (group_add(g, (const unsigned char *)alt_tgt, strlen(alt_tgt), rule->weight, rule->rule_id, error, error_len, max_per_term) != 0) { free_groups(groups, ngroups); hq_tok_list_free(&qt); free_dict(&dict); return -1; }
-                total_alt++;
+                total_alt += g->an - before;
                 if ((int)total_alt > max_total) { free_groups(groups, ngroups); hq_tok_list_free(&qt); free_dict(&dict); snprintf(error,error_len,"synonym expansion limit exceeded (max %d total alternatives per query)", max_total); return -1; }
             }
         }
@@ -306,20 +335,22 @@ int holo_synonyms_search_json(const char *bundle_path, const char *table, const 
     hq_tok_list_free(&qt);
     /* Open bundle and scan text rows via query engine. */
     HoloQueryCatalog *cat = holo_query_catalog_new(); char berr[512];
-    if (!cat || holo_query_catalog_add_bundle(cat, NULL, bundle_path, berr, sizeof(berr)) != 0) { free_groups(groups, ngroups); free_dict(&dict); snprintf(error,error_len,"cannot open bundle: %s",berr); if(cat) holo_query_catalog_free(cat); return -1; }
+    if (!cat || holo_query_catalog_add_bundle(cat, NULL, bundle_path, berr, sizeof(berr)) != 0) { free_groups(groups, ngroups); free_phrases(phrase_terms, phrase_weights, phrase_rules, nphrase); free_dict(&dict); snprintf(error,error_len,"cannot open bundle: %s",berr); if(cat) holo_query_catalog_free(cat); return -1; }
     SBuf sql = {0}; sb_add(&sql, "SELECT "); sb_add(&sql, "\""); sb_add(&sql, column); sb_add(&sql, "\" FROM \""); sb_add(&sql, table); sb_add(&sql, "\"");
     char *sqlz = dup_n(sql.p, sql.len); free(sql.p);
     HoloQueryCursor *cur = holo_query_open(cat, sqlz, berr, sizeof(berr)); free(sqlz);
-    if (!cur) { holo_query_catalog_free(cat); free_groups(groups, ngroups); free_dict(&dict); snprintf(error,error_len,"cannot open table/column: %s",berr); return -1; }
+    if (!cur) { holo_query_catalog_free(cat); free_groups(groups, ngroups); free_phrases(phrase_terms, phrase_weights, phrase_rules, nphrase); free_dict(&dict); snprintf(error,error_len,"cannot open table/column: %s",berr); return -1; }
+    uint64_t source_row = 0;
     SRow *rows = NULL; size_t nr = 0, capr = 0; char *rb = (char *)malloc(4*1024*1024);
     for (;;) { int st = holo_query_next(cur, rb, 4*1024*1024, berr, sizeof(berr)); if (st < 0) { snprintf(error,error_len,"scan failed: %s",berr); break; } if (st == 0) break;
         HoloJson *rj = holo_json_parse(rb, strlen(rb), berr, sizeof(berr)); if (!rj) { snprintf(error,error_len,"invalid row JSON"); break; }
         const HoloJsonValue *ro = holo_json_root(rj); const HoloJsonValue *tv = holo_json_get(ro, column);
-        if (tv && holo_json_type(tv) == HOLO_JSON_STRING) { size_t tl=0; const char *tx=holo_json_get_string(tv,&tl); if (nr==capr){size_t nc=capr?capr*2:64; SRow *nn=(SRow*)realloc(rows,nc*sizeof(SRow)); if(!nn){snprintf(error,error_len,"out of memory rows"); holo_json_free(rj); break;} rows=nn; capr=nc;} rows[nr].text=dup_n(tx,tl); rows[nr].len=tl; nr++; }
+        if (tv && holo_json_type(tv) == HOLO_JSON_STRING) { size_t tl=0; const char *tx=holo_json_get_string(tv,&tl); if (nr==capr){size_t nc=capr?capr*2:64; SRow *nn=(SRow*)realloc(rows,nc*sizeof(SRow)); if(!nn){snprintf(error,error_len,"out of memory rows"); holo_json_free(rj); break;} rows=nn; capr=nc;} rows[nr].text=dup_n(tx,tl); rows[nr].len=tl; rows[nr].source_row=source_row; nr++; }
+        source_row++;
         holo_json_free(rj);
     }
     free(rb); holo_query_close(cur);
-    if (error && error_len && error[0]) { for(size_t i=0;i<nr;i++) free(rows[i].text); free(rows); holo_query_catalog_free(cat); if(groups) free_groups(groups,ngroups); free_dict(&dict); return -1; }
+    if (error && error_len && error[0]) { for(size_t i=0;i<nr;i++) free(rows[i].text); free(rows); holo_query_catalog_free(cat); free_groups(groups,ngroups); free_phrases(phrase_terms,phrase_weights,phrase_rules,nphrase); free_dict(&dict); return -1; }
     /* Pass 1: corpus stats for all alternative tokens/phrase strings. */
     size_t N = 0; double dl_sum = 0;
     size_t *df = NULL; size_t ndf = 0;
@@ -349,16 +380,12 @@ int holo_synonyms_search_json(const char *bundle_path, const char *table, const 
                 }
                 if (best_ai >= 0) {
                     matched_groups++; score += best;
-                    Alt *a=&groups[gi].a[best_ai]; int is_exact = strcmp(a->rules,"__exact__")==0; if(is_exact) any_exact=1;
+                    Alt *a=&groups[gi].a[best_ai]; int is_exact = a->rules.count == 0; if(is_exact) any_exact=1;
                     if (detail.len > 1) sb_add(&detail, ","); sb_add(&detail, "{\"original\":"); sb_json(&detail,(const char*)groups[gi].orig,groups[gi].olen);
                     sb_add(&detail, ",\"matched_term\":"); sb_json(&detail,(const char*)a->term,a->len);
                     sb_add(&detail, ",\"matched_original\":"); sb_add(&detail,is_exact?"true":"false");
                     sb_printf(&detail, ",\"weight\":%.6g,\"rule_ids\":[", a->weight);
-                    char rules_copy[512]; snprintf(rules_copy,sizeof(rules_copy),"%s",a->rules); int first=1;
-                    char *rp = rules_copy;
-                    while (rp && *rp) { char *comma = strchr(rp, ','); if (comma) *comma = 0;
-                        if (strcmp(rp, "__exact__") != 0) { if(!first) sb_add(&detail,","); first=0; sb_add(&detail,"\""); sb_add(&detail,rp); sb_add(&detail,"\""); }
-                        rp = comma ? comma + 1 : NULL; }
+                    emit_rule_ids(&detail, &a->rules);
                     sb_add(&detail, "],\"reason\":"); sb_json(&detail,is_exact?"exact":"synonym",is_exact?5:7);
                     sb_add(&detail, "}");
                 }
@@ -371,13 +398,10 @@ int holo_synonyms_search_json(const char *bundle_path, const char *table, const 
             for (size_t pi=0; pi<nphrase; pi++) { unsigned int occ=0; (void)syn_count_profile(profile,rows[ri].text,rows[ri].len,phrase_terms[pi],strlen(phrase_terms[pi]),&occ,NULL,NULL); if(occ>0){ double idf=log(1.0+((double)N-(double)df[pi]+0.5)/((double)df[pi]+0.5)); double denom=(double)occ+k1*(1.0-b+b*((double)doc.count/(avgdl>0?avgdl:1.0))); double sc=idf*(double)occ*(k1+1.0)/denom*phrase_weights[pi]; if(sc>best_sc){best_sc=sc;best_pi=(int)pi;} } }
             if (best_pi < 0) { hq_tok_list_free(&doc); free(detail.p); continue; }
             score=best_sc; matched=1;
-            int is_exact = strcmp(phrase_rules[best_pi],"__exact__")==0; any_exact=is_exact;
+            int is_exact = best_pi == 0; any_exact=is_exact;
             sb_add(&detail, "{\"original\":"); sb_json(&detail,query,strlen(query)); sb_add(&detail, ",\"matched_term\":"); sb_json(&detail,phrase_terms[best_pi],strlen(phrase_terms[best_pi]));
             sb_add(&detail, ",\"matched_original\":"); sb_add(&detail,is_exact?"true":"false"); sb_printf(&detail, ",\"weight\":%.6g,\"rule_ids\":[", phrase_weights[best_pi]);
-            if(!is_exact){ char rc2[512]; snprintf(rc2,sizeof(rc2),"%s",phrase_rules[best_pi]); char *rp2=rc2; int f2=1;
-                while (rp2 && *rp2) { char *cm = strchr(rp2, ','); if (cm) *cm = 0;
-                    if (strcmp(rp2, "__exact__") != 0) { if(!f2) sb_add(&detail,","); f2=0; sb_add(&detail,"\""); sb_add(&detail,rp2); sb_add(&detail,"\""); }
-                    rp2 = cm ? cm + 1 : NULL; } }
+            emit_rule_ids(&detail, &phrase_rules[best_pi]);
             sb_add(&detail, "],\"reason\":"); sb_json(&detail,is_exact?"exact":"synonym",is_exact?5:7); sb_add(&detail, "}");
         }
         sb_add(&detail, "]");
@@ -389,9 +413,15 @@ int holo_synonyms_search_json(const char *bundle_path, const char *table, const 
     for (size_t i=0;i<nres;i++) for (size_t j=i+1;j<nres;j++) { Res *a=&res[i], *b=&res[j]; int swap=0; if(a->exact!=b->exact) swap=a->exact<b->exact; else if(a->score!=b->score) swap=a->score<b->score; else swap=a->ri>b->ri; if(swap){Res t=*a;*a=*b;*b=t;} }
     SBuf out={0}; sb_add(&out,"{\"contract\":\"holo.synonym.search.v1\",\"resource\":{\"path\":"); sb_json(&out,dict_path,strlen(dict_path)); sb_printf(&out,",\"sha256\":\"%s\",\"rules\":%lu},\"query\":", dict.digest, (unsigned long)dict.n); sb_json(&out,query,strlen(query));
     sb_printf(&out,",\"domain\":"); sb_json(&out,domain,strlen(domain)); sb_printf(&out,",\"mode\":\"%s\",\"returned\":%lu,\"total_matches\":%lu,\"results\":[", all_terms?"all":"any", (unsigned long)(nres<(size_t)top_k?nres:(size_t)top_k), (unsigned long)nres);
-    size_t printed=0; for (size_t i=0;i<nres && printed<(size_t)top_k;i++,printed++){ if(printed) sb_add(&out,","); sb_printf(&out,"{\"row_index\":%lu,\"text\":", (unsigned long)res[i].ri); sb_json(&out,rows[res[i].ri].text,rows[res[i].ri].len); sb_printf(&out,",\"score\":%.17g,\"exact_match\":%s,\"groups\":%s}", res[i].score, res[i].exact?"true":"false", res[i].detail); }
+    size_t printed=0; for (size_t i=0;i<nres && printed<(size_t)top_k;i++,printed++){ if(printed) sb_add(&out,","); sb_printf(&out,"{\"row_index\":%llu,\"text\":", (unsigned long long)rows[res[i].ri].source_row); sb_json(&out,rows[res[i].ri].text,rows[res[i].ri].len); sb_printf(&out,",\"score\":%.17g,\"exact_match\":%s,\"groups\":%s}", res[i].score, res[i].exact?"true":"false", res[i].detail); }
     sb_add(&out,"]}"); *out_json=out.p;
-    for(size_t i=0;i<nres;i++) free(res[i].detail); free(res); for(size_t i=0;i<nr;i++) free(rows[i].text); free(rows); for(size_t i=0;i<ngroups;i++){ free(groups[i].orig); for(size_t k=0;k<groups[i].an;k++) free(groups[i].a[k].term); free(groups[i].a);} free(groups); if(phrase_terms){for(size_t i=0;i<nphrase;i++)free(phrase_terms[i]);free(phrase_terms);} free(phrase_weights); free(phrase_rules); free_dict(&dict); holo_query_catalog_free(cat); return 0;
+    for(size_t i=0;i<nres;i++) free(res[i].detail); free(res); for(size_t i=0;i<nr;i++) free(rows[i].text); free(rows); free_groups(groups,ngroups); free_phrases(phrase_terms, phrase_weights, phrase_rules, nphrase); free_dict(&dict); holo_query_catalog_free(cat); return 0;
+phrase_oom:
+    free_phrases(phrase_terms, phrase_weights, phrase_rules, nphrase);
+    hq_tok_list_free(&qt);
+    free_dict(&dict);
+    snprintf(error, error_len, "out of memory collecting synonym alternatives");
+    return -1;
 }
 
 /* Formal product path backed by the runtime ABI 4 synonym operator.  The
